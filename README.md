@@ -15,9 +15,9 @@
 
 | Resource | Link |
 |---|---|
-| **Live Web App** | `<PASTE_RENDER_FRONTEND_URL_HERE>` |
-| **1-Click Auto-Demo** | `<PASTE_RENDER_FRONTEND_URL_HERE>/?demo=1` |
-| **Backend Health Check** | `<PASTE_RENDER_BACKEND_URL_HERE>/api/health` |
+| **Live Web App** | https://muledetect-frontend.onrender.com |
+| **1-Click Auto-Demo** | https://muledetect-frontend.onrender.com/?demo=1 |
+| **Backend Health Check** | https://muledetect-backend.onrender.com/api/health |
 | **Demo Video (< 2 min, MP4)** | `<PASTE_GOOGLE_DRIVE_SHARE_LINK_HERE>` |
 | **GitHub Repository** | https://github.com/SayaliSawant18/muledetect |
 

@@ -1,0 +1,70 @@
+/* MuleDetect Design Tokens — Institutional Swiss Banking Desk
+ * Rules:
+ * - Single brand accent: #1D4ED8 (Institutional Cobalt)
+ * - Single corner radius: 6px everywhere
+ * - Strict 4px / 8px spacing rhythm
+ * - Zero purple gradients, zero neon glows
+ */
+
+:root {
+  /* Surfaces */
+  --bg-canvas: #F7F8FA;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F1F3F6;
+  --bg-hover: #EBEEF3;
+  --bg-active: #EFF6FF;
+
+  /* Borders */
+  --border: #E2E6EC;
+  --border-strong: #CBD2DC;
+  --border-accent: #BFDBFE;
+
+  /* Ink */
+  --ink: #111827;
+  --ink-secondary: #4B5563;
+  --ink-muted: #6B7280;
+
+  /* Single Brand Accent */
+  --accent: #1D4ED8;
+  --accent-hover: #1E40AF;
+  --accent-soft: #EFF6FF;
+  --accent-ink: #1E3A8A;
+
+  /* Semantic Status (Strictly for Risk & Money States) */
+  --risk-high: #C81E1E;
+  --risk-high-bg: #FEF2F2;
+  --risk-high-border: #FECACA;
+
+  --risk-hold: #B45309;
+  --risk-hold-bg: #FFFBEB;
+  --risk-hold-border: #FDE68A;
+
+  --risk-monitor: #1D4ED8;
+  --risk-monitor-bg: #EFF6FF;
+  --risk-monitor-border: #BFDBFE;
+
+  --risk-safe: #047857;
+  --risk-safe-bg: #ECFDF5;
+  --risk-safe-border: #A7F3D0;
+
+  --risk-frozen: #1F2937;
+  --risk-frozen-bg: #F3F4F6;
+  --risk-frozen-border: #D1D5DB;
+
+  /* Single Corner Radius */
+  --radius: 6px;
+
+  /* Spacing Scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 140ms;
+  --dur-base: 220ms;
+}

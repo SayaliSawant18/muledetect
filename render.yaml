@@ -1,0 +1,38 @@
+# Render Blueprint: MuleDetect (FastAPI web service + React static site).
+# Enter MONGO_URL (MongoDB Atlas mongodb+srv:// URI) in the Render dashboard on first deploy.
+services:
+  - type: web
+    name: muledetect-backend
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: MONGO_URL
+        sync: false
+      - key: DB_NAME
+        value: muledetect
+      - key: CORS_ORIGINS
+        value: "*"
+
+  - type: web
+    name: muledetect-frontend
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      # Public https URL of the backend (browser-reachable from the static CDN).
+      - key: VITE_BACKEND_URL
+        fromService:
+          name: muledetect-backend
+          type: web
+          envVarKey: RENDER_EXTERNAL_URL

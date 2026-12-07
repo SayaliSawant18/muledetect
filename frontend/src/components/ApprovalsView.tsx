@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { CheckCircle2, Inbox, Lock, ShieldAlert, XCircle } from "lucide-react";
 import { apiGet, apiPost, describeApiError } from "@/lib/api";
 import type { ApprovalRequest, DecisionResult, Me } from "@/lib/types";
-import { APPROVAL_LABEL, PRIORITY_META, clock, inr, relTime } from "@/lib/format";
+import { APPROVAL_LABEL, PRIORITY_META, inr, relTime } from "@/lib/format";
 import { Badge, Button, EmptyState, Surface, cn } from "@/components/ds/primitives";
 import AccountBadges from "@/components/AccountBadges";
 
@@ -68,7 +68,7 @@ function ApprovalDetail({ a, me, onOpenCase }: { a: ApprovalRequest; me?: Me; on
           </div>
           <Badge tone={STATUS_TONE[a.status]} testId="approval-status-badge">{a.status}</Badge>
         </div>
-        <p className="mt-3 text-[13.5px] text-ink-secondary">Requested by <strong className="text-ink">{a.requested_by}</strong> at {clock(a.requested_at)}</p>
+        <p className="mt-3 text-[13.5px] text-ink-secondary">Requested by <strong className="text-ink">{a.requested_by}</strong> on {new Date(a.requested_at).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata" })} IST</p>
         <blockquote className="mt-2 border-l-2 border-accent pl-3 text-[13.5px] text-ink" data-testid="approval-justification">{a.justification_note}</blockquote>
         <p className="mt-3 text-[13px] text-ink-secondary" data-testid="approval-evidence">{a.evidence_summary}</p>
         <button onClick={() => onOpenCase(a.account_id)} className="mt-2 text-[13px] font-medium text-accent hover:underline" data-testid="approval-open-case">Open full case evidence</button>

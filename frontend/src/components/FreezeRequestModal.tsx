@@ -36,7 +36,7 @@ export default function FreezeRequestModal({
       open={open}
       onClose={onClose}
       maxWidth="max-w-2xl"
-      title={`Request bank ${APPROVAL_LABEL[kind].toLowerCase()} (Maker)`}
+      title={`Request: ${APPROVAL_LABEL[kind]} (Maker)`}
       description="Nothing is frozen now. A Bank-Authorized Officer (Checker) must review the evidence and approve before any account is restricted."
       testId="freeze-request-dialog"
       footer={
@@ -57,7 +57,7 @@ export default function FreezeRequestModal({
             <div className="flex items-start gap-2.5 rounded-[6px] border border-[#FDE68A] bg-[#FFFBEB] px-3.5 py-3 text-[13px] text-[#92400E]" data-testid="freeze-request-warning">
               <TriangleAlert className="mt-0.5 size-4 shrink-0 text-[#B45309]" aria-hidden="true" />
               <span>
-                {flagged.length} linked account{flagged.length === 1 ? " is" : "s are"} a merchant, trader or receive-only account.
+                {flagged.length === 1 ? "1 account in this request is" : `${flagged.length} accounts in this request are`} merchant, trader or receive-only.
                 These are often legitimate businesses or victims. Check them before requesting a freeze.
               </span>
             </div>

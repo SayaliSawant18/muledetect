@@ -109,9 +109,8 @@ export default function CaseDetail({
   const isHeldOrFrozen =
     accountStatus === "held" ||
     accountStatus === "frozen" ||
-    alert?.status === "HELD" ||
-    alert?.status === "ESCALATED" ||
-    alert?.status === "FROZEN";
+    alert?.status === "FROZEN" ||
+    (mode !== "SHADOW" && (alert?.status === "HELD" || alert?.status === "ESCALATED"));
 
   const shadow = mode === "SHADOW";
   const shadowHoldMs = alert?.shadow_hold_until ? new Date(alert.shadow_hold_until).getTime() - now : 0;

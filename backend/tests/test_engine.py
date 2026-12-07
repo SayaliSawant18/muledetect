@@ -382,3 +382,124 @@ def test_fund_trace_partitions_recoverable_vs_exited():
     assert t["recovery_priority"] == "CRITICAL_GOLDEN_HOUR"
     g.accounts["M"]["status"] = "held"  # once M is held, its balance is recoverable
     assert trace(g, "M")["recoverable_amount_inr"] == pytest.approx(30_000)
+
+
+# ---------- supplemental regression (auth gates, maker-checker edge cases) ----------
+def _top(client, pattern="hub_spoke"):
+    res = client.post(f"/simulate/{pattern}").json()
+    inv = set(res["accounts_involved"])
+    alerts = [a for a in client.get("/alerts", params={"limit": 500}).json() if a["account_id"] in inv
+              and a["status"] not in ("FROZEN", "CLEARED")]
+    assert alerts, "simulation produced no alerts"
+    return max(alerts, key=lambda a: a["score"])
+
+
+# --- system mode ---
+def test_mode_get_shape(client):
+    m = client.get("/system/mode").json()
+    assert m["mode"] in ("SHADOW", "ENFORCE") and isinstance(m["description"], str)
+
+
+def test_mode_invalid_value_rejected(client):
+    r = client.post("/system/mode", json={"mode": "YOLO"}, headers=staff_headers("checker"))
+    assert r.status_code == 422
+
+
+# --- alerts list + fund trace ---
+def test_alerts_have_recovery_fields_and_fund_trace(client):
+    a = _top(client, "pass_through")
+    for k in ("recoverable_amount_inr", "recovery_rate_pct", "recovery_priority", "account_type", "is_blacklisted",
+              "is_receive_only", "shadow_recommended_action"):
+        assert k in a, k
+    ft = client.get(f"/alerts/{a['alert_id']}/fund-trace").json()
+    assert ft["alert_id"] == a["alert_id"]
+    total = ft["total_traced_inflow_inr"]
+    parts = ft["recoverable_amount_inr"] + ft["at_risk_layering_inr"] + ft["exited_unrecoverable_inr"]
+    assert total > 0 and parts == pytest.approx(total, rel=0.02)
+    assert ft["recoverable_amount_inr"] == pytest.approx(a["recoverable_amount_inr"])
+    assert isinstance(ft["recovery_targets"], list)
+
+
+def test_fund_trace_404(client):
+    assert client.get("/alerts/ALT-NOPE/fund-trace").status_code == 404
+
+
+# --- auth gates ---
+def test_auth_gates(client):
+    assert client.get("/approvals").status_code == 401
+    assert client.get("/grievances").status_code == 401
+    assert client.get("/me").status_code == 401
+    assert client.post("/approvals/APR-X/decide", json={"decision": "approve", "authorizer_name": "Xy"}).status_code == 401
+
+
+def test_me_and_users_roles(client):
+    me = client.get("/me", headers=staff_headers("investigator")).json()
+    assert me["role"] == "investigator" and me["can_approve"] is False and me["can_manage_users"] is False
+    me = client.get("/me", headers=staff_headers("checker")).json()
+    assert me["role"] == "checker" and me["can_approve"] is True
+    assert client.get("/users", headers=staff_headers("checker")).status_code == 403
+    assert client.get("/users", headers=staff_headers("investigator")).status_code == 403
+
+
+# --- maker-checker edge cases ---
+def test_checker_cannot_decide_own_request(client):
+    a = _top(client, "circular")
+    ck = staff_headers("checker")
+    req = client.post(f"/alerts/{a['alert_id']}/freeze-request", headers=ck,
+                      json={"action_type": "FREEZE_ACCOUNT", "justification_note": "TEST_ self-approval attempt"})
+    assert req.status_code == 200, req.text
+    r = client.post(f"/approvals/{req.json()['approval_id']}/decide", headers=ck,
+                    json={"decision": "approve", "authorizer_name": "Self Check"})
+    assert r.status_code == 403
+    # clean up: reject by... nobody else is a checker in tests -> leave pending but verify not frozen
+    assert client.get(f"/accounts/{a['account_id']}").json()["account"]["status"] != "frozen"
+
+
+def test_freeze_request_justification_required(client):
+    a = _top(client, "pass_through")
+    r = client.post(f"/alerts/{a['alert_id']}/freeze-request", headers=staff_headers("investigator"),
+                    json={"action_type": "FREEZE_ACCOUNT", "justification_note": "short"})
+    assert r.status_code == 422
+
+
+def test_unauthenticated_clear_cannot_unfreeze_approved_freeze(client):
+    """SECURITY: an approved (maker-checker) freeze must not be undone by the open, unauthenticated triage endpoint."""
+    a = _top(client, "pass_through")
+    aid, acc = a["alert_id"], a["account_id"]
+    req = client.post(f"/alerts/{aid}/freeze-request", headers=staff_headers("investigator"),
+                      json={"action_type": "FREEZE_ACCOUNT", "justification_note": "TEST_ freeze then clear"}).json()
+    d = client.post(f"/approvals/{req['approval_id']}/decide", headers=staff_headers("checker"),
+                    json={"decision": "approve", "authorizer_name": "R. Iyer"}).json()
+    assert d["frozen_accounts"] == [acc]
+    r = client.post(f"/alerts/{aid}/action", json={"action": "clear"})  # no auth header
+    status = client.get(f"/accounts/{acc}").json()["account"]["status"]
+    assert r.status_code in (401, 403, 409) or status == "frozen", \
+        f"anonymous 'clear' returned {r.status_code} and account is now '{status}' (freeze bypassed)"
+
+
+# --- grievances ---
+def test_grievance_lookup_and_validation(client):
+    look = client.post("/grievances/lookup", json={"reference": "ACC-2001"})
+    assert look.status_code == 200
+    j = look.json()
+    assert j["account_id"] == "ACC-2001" and "*" in j["holder_name_masked"]
+    assert client.post("/grievances/lookup", json={"reference": "ACC-NOPE9"}).status_code == 404
+    assert client.post("/grievances/lookup", json={"reference": "ab"}).status_code == 422
+    assert client.get("/grievances/GRV-NOPE").status_code == 404
+    bad = client.post("/grievances", json={"reference": "ACC-2001", "customer_name": "T", "contact_info": "x",
+                                           "category": "OTHER", "explanation": "short"})
+    assert bad.status_code == 422
+
+
+def test_investigator_cannot_unfreeze_via_grievance(client):
+    a = _top(client, "pass_through")
+    _approve_freeze(client, a["alert_id"], "FREEZE_ACCOUNT")
+    g = client.post("/grievances", json={"reference": a["account_id"], "customer_name": "Test Customer",
+                                         "contact_info": "+91 9000000001", "category": "OTHER",
+                                         "explanation": "Genuine transfers, please review."}).json()
+    body = {"action": "unfreeze_and_clear", "note": "x"}
+    assert client.post(f"/grievances/{g['grievance_id']}/resolve", json=body,
+                       headers=staff_headers("investigator")).status_code == 403
+    assert client.get(f"/accounts/{a['account_id']}").json()["account"]["status"] == "frozen"
+    r = client.post(f"/grievances/{g['grievance_id']}/resolve", json=body, headers=staff_headers("checker"))
+    assert r.status_code == 200 and client.get(f"/accounts/{a['account_id']}").json()["account"]["status"] == "active"

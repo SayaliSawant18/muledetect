@@ -1,5 +1,7 @@
 """Engine mode (SHADOW / ENFORCE) and watchlist management."""
 
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException
 
 from db import ACCOUNTS, ACTIONS, db
@@ -36,7 +38,6 @@ async def set_blacklist(account_id: str, body: BlacklistRequest, member: dict = 
            "blacklist_reason": body.blacklist_reason if body.is_blacklisted else None}
     meta.update(upd)
     await db[ACCOUNTS].update_one({"account_id": account_id}, {"$set": upd})
-    from datetime import datetime, timezone
     await db[ACTIONS].insert_one(Action(account_id=account_id, actor="investigator",
                                         action="WATCHLIST_ADDED" if body.is_blacklisted else "WATCHLIST_REMOVED",
                                         note=f"{upd['blacklist_source'] or ''} by {member.get('email') or member['user_id']}",

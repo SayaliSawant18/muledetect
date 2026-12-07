@@ -208,27 +208,28 @@ export default function CaseList({
                     </div>
                   </div>
 
-                  <AccountBadges
-                    type={a.account_type}
-                    receiveOnly={a.is_receive_only}
-                    blacklisted={a.is_blacklisted}
-                    compact
-                    idPrefix={`alert-${a.account_id}`}
-                    className="mt-2"
-                  />
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <AccountBadges
+                      type={a.account_type}
+                      receiveOnly={a.is_receive_only}
+                      blacklisted={a.is_blacklisted}
+                      compact
+                      idPrefix={`alert-${a.account_id}`}
+                    />
+                    <Badge
+                      tone={a.recoverable_amount_inr > 0 ? PRIORITY_META[a.recovery_priority].tone : "neutral"}
+                      testId={`alert-recoverable-${a.account_id}`}
+                      className="shrink-0 px-1.5 py-0 font-mono text-[11px]"
+                    >
+                      {inr(a.recoverable_amount_inr)} recoverable
+                    </Badge>
+                  </div>
 
                   <div className="mt-2 flex items-center justify-between gap-2">
                     <span className="truncate text-[12px] text-ink-secondary">
                       {primaryPattern}
                       {a.patterns.length > 1 ? ` +${a.patterns.length - 1}` : ""}
                     </span>
-                    <Badge
-                      tone={a.recoverable_amount_inr > 0 ? PRIORITY_META[a.recovery_priority].tone : "neutral"}
-                      testId={`alert-recoverable-${a.account_id}`}
-                      className="ml-auto px-1.5 py-0 font-mono text-[11px]"
-                    >
-                      {inr(a.recoverable_amount_inr)} recoverable
-                    </Badge>
                     {a.status !== "OPEN" && (
                       <Badge tone={STATUS_TONE[a.status]} className="px-1.5 py-0 text-[11px]">
                         {STATUS_LABEL[a.status]}

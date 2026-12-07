@@ -11,7 +11,7 @@ from models import (
     Grievance, GrievanceCreate, GrievancePublic, GrievanceStaffView, GrievanceStatus, LookupRequest, LookupResult,
     ResolveBody,
 )
-from staff import current_member
+from staff import CHECKER_ROLES, current_member
 
 router = APIRouter()
 
@@ -38,7 +38,8 @@ async def _resolve_ref(ref: str) -> tuple[dict, Optional[dict]]:
     acct = await db[ACCOUNTS].find_one({"account_id": acc_id}, {"_id": 0})
     if not acct:
         raise HTTPException(status_code=404, detail="No account or case found for this reference")
-    alert = alert or await db[ALERTS].find_one({"account_id": acc_id}, {"_id": 0, "subgraph": 0})
+    alert = alert or await db[ALERTS].find_one({"account_id": acc_id}, {"_id": 0, "subgraph": 0},
+                                               sort=[("updated_at", -1)])
     return acct, alert
 
 
@@ -61,9 +62,15 @@ async def lookup(body: LookupRequest):
         rs = "CLEARED"
     else:
         rs = "NO_RESTRICTION"
+    gs = await db[GRIEVANCES].find({"account_id": acct["account_id"]}, {"_id": 0}).sort("created_at", -1).to_list(20)
+    if rs == "NO_RESTRICTION" and any(g["status"] in ("SUBMITTED", "UNDER_REVIEW") for g in gs):
+        rs = "UNDER_REVIEW"
     pats = [PLAIN[p] for p in (alert or {}).get("patterns", []) if p in PLAIN]
     if rs == "NO_RESTRICTION":
         reason = "There is no restriction on this account. All payments are working normally."
+    elif rs == "UNDER_REVIEW" and not alert:
+        reason = ("Your review request is with a bank officer. Payments on this account continue to work while "
+                  "the review is completed.")
     elif rs == "CLEARED":
         reason = "A previous review was completed and your account access is fully restored."
     else:
@@ -71,7 +78,6 @@ async def lookup(body: LookupRequest):
                   + (pats[0] if pats else "of an unusual pattern of recent transfers") + ". "
                   "Incoming payments are not affected. If these transfers were genuine, submit a review request "
                   "below with an invoice, UTR or receipt reference and a bank officer will respond within the SLA.")
-    gs = await db[GRIEVANCES].find({"account_id": acct["account_id"]}, {"_id": 0}).sort("created_at", -1).to_list(20)
     return LookupResult(account_id=acct["account_id"], holder_name_masked=_mask(acct["holder_name"]),
                         restriction_status=rs, plain_reason=reason, inbound_credits_open=rs != "FROZEN",
                         review_sla_hours=SLA_HOURS, grievances=[_public(g) for g in gs])
@@ -81,7 +87,8 @@ async def lookup(body: LookupRequest):
 async def submit(body: GrievanceCreate):
     acct, alert = await _resolve_ref(body.reference)
     if await db[GRIEVANCES].count_documents({"account_id": acct["account_id"],
-                                             "status": {"$in": ["SUBMITTED", "UNDER_REVIEW"]}}, limit=1):
+                                             "status": {"$in": ["SUBMITTED", "UNDER_REVIEW",
+                                                                "ADDITIONAL_INFO_REQUIRED"]}}, limit=1):
         raise HTTPException(status_code=409, detail="A review request for this account is already open")
     now = datetime.now(timezone.utc)
     g = Grievance(account_id=acct["account_id"], alert_id=alert["alert_id"] if alert else None,
@@ -127,6 +134,10 @@ async def resolve(grievance_id: str, body: ResolveBody, member: dict = Depends(c
         raise HTTPException(status_code=409, detail="Ticket already closed")
     reviewer = body.reviewer_name or member.get("name") or member.get("email") or member["user_id"]
     if body.action == "unfreeze_and_clear":
+        frozen = engine.graph.accounts.get(g["account_id"], {}).get("status") == "frozen"
+        if frozen and member["role"] not in CHECKER_ROLES:
+            raise HTTPException(status_code=403, detail="Unfreezing a Checker-approved freeze needs a Bank-Authorized "
+                                                        "Officer (Checker)")
         alert = await db[ALERTS].find_one({"account_id": g["account_id"]}, {"alert_id": 1})
         await engine.restore_account(g["account_id"], alert["alert_id"] if alert else g.get("alert_id"),
                                      "GRIEVANCE_CLEARED_FALSE_POSITIVE",

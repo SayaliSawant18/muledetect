@@ -77,6 +77,11 @@ async def get_alert(alert_id: str):
 
 @router.post("/alerts/{alert_id}/action", response_model=ActionResult)
 async def alert_action(alert_id: str, body: ActionRequest):
+    doc = await db[ALERTS].find_one({"alert_id": alert_id}, {"account_id": 1})
+    if doc and body.action in ("clear", "monitor") and \
+            engine.graph.accounts.get(doc["account_id"], {}).get("status") == "frozen":
+        raise HTTPException(status_code=409, detail="This account was frozen with Checker approval. Only a Checker can "
+                                                    "release it, through a customer grievance review.")
     frozen = await engine.apply_action(alert_id, body.action, body.note)
     if frozen is None:
         raise HTTPException(status_code=404, detail="alert not found")

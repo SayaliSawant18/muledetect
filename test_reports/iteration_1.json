@@ -1,0 +1,51 @@
+{
+  "summary": "First full run on the MuleDetect upgrade (6 pillars). Backend: the existing suite (22 tests) passes, and I added 10 regression tests, of which 9 pass and 1 fails on a real security bug. Frontend: I tested every requested flow end to end through the public URL as investigator, checker and admin (signed in with Clerk tickets). Almost everything works: sign-in redirect, public /grievance page, mode-switcher role gating, SHADOW and ENFORCE simulation, the shadow cash-out toast, Benchmarks shadow panel, sort and badges, classification check, fund trace, the full maker-checker flow (request, badge, approve freezes 5 accounts, reject leaves accounts active, checker cannot decide own request), the grievance portal (lookup, appeal, GRV ticket, tracking), Grievances tab Verify & Unfreeze (account active, alert CLEARED), and the admin-only Staff tab. yarn build (tsc -b && vite build) passes. Main issue: maker-checker can be bypassed when unfreezing.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "POST /api/alerts/{id}/action {action:'clear'}", "issue": "No login needed, and it sets the account to 'active' even when it is FROZEN after a Checker approved the freeze. Anyone can undo an approved freeze, and the actor is logged as 'investigator'. Reproduced: tests/test_upgrade_regression.py::test_unauthenticated_clear_cannot_unfreeze_approved_freeze (got 200, account went frozen -> active). apply_action('clear') in engine/pipeline.py does not guard frozen accounts.", "priority": "CRITICAL"},
+      {"endpoint": "POST /api/grievances/{id}/resolve {action:'unfreeze_and_clear'}", "issue": "Any signed-in staff member, including investigator (Maker), can unfreeze an account that a Checker froze, with no Checker involved. Verified: ACC-1093 was frozen through an approved APR; the investigator token resolved a grievance and the account became active. Breaks the symmetry of maker-checker. Unfreezing a FROZEN account should need a checker/admin role, or create an UNFREEZE approval. Releasing a 15-minute hold can stay with the investigator.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "POST /api/grievances", "issue": "The duplicate check only looks at SUBMITTED/UNDER_REVIEW. While a ticket is ADDITIONAL_INFO_REQUIRED, the customer can open a second parallel ticket (verified: got 200 and a new GRV)."},
+      {"endpoint": "POST /api/grievances/lookup", "issue": "Public and unauthenticated. Anyone can enumerate account IDs (ACC-xxxx) to learn that an account exists, its masked holder name, its restriction status and its grievance history. Add rate limiting, or a second factor (registered mobile/OTP) before showing status."},
+      {"endpoint": "POST /api/alerts/{id}/freeze-request", "issue": "body.requested_by is set by the client and overrides the displayed maker name, so the maker identity can be spoofed in the UI and audit note. requested_by_user_id is still correct. Use the server-side member name only."},
+      {"endpoint": "grievances._resolve_ref", "issue": "Looking up an alert by account_id uses find_one with no sort, so it may pick a stale alert when an account has more than one."},
+      {"endpoint": "seed: reset_sample_grievances", "issue": "The 3 seeded grievances (ACC-3001, ACC-2001, ACC-1001) point at accounts that are 'active · no alert'. The portal shows 'No restriction' next to an 'Under review' ticket, and Verify & Unfreeze on them does nothing. Consider seeding a hold/alert so the demo story is consistent."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "CaseDetail Test Cash-Out button", "issue": "In SHADOW mode on an ESCALATED/HELD alert, the label reads 'Test Cash-Out Block' instead of 'Test Cash-Out (Shadow)'. isHeldOrFrozen includes alert.status HELD/ESCALATED, and in shadow mode those are only recommendations. The toast is correct ('would have blocked').", "selector": "[data-testid='test-cashout-button']", "priority": "LOW"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "FreezeRequestModal", "issues": ["Title grammar: 'Request bank freeze ring (Maker)'. Should read e.g. 'Request ring freeze (Maker)'.", "Warning grammar: '2 linked accounts are a merchant, trader or receive-only account'.", "Freeze Ring targets include inbound senders (e.g. ACC-1025/ACC-1093) and receive-only victims. A warning is shown, but per-target checkboxes would let the Maker exclude likely victims."]},
+      {"screen": "Approvals detail", "issues": ["'Requested by X at 03:28:01' shows a time only, with no date or timezone."]},
+      {"screen": "CaseList card", "issues": ["Pattern label truncates heavily ('Rapid P...', 'Ra...') when the recoverable pill and status pill are present."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_engine.py", "/app/backend/tests/test_upgrade_regression.py", "/app/test_reports/pytest/pytest_results.xml", "/app/test_reports/pytest/upgrade_regression.xml"],
+  "action_items": [
+    "CRITICAL: Block 'clear' (and 'monitor') in apply_action when the account is frozen, or require checker auth for those actions; never set a frozen account to active through the open triage endpoint.",
+    "HIGH: Require a checker/admin role, or a maker-checker approval, for grievance unfreeze_and_clear when the account status is 'frozen'.",
+    "Include ADDITIONAL_INFO_REQUIRED in the duplicate-open-grievance check.",
+    "Ignore client-supplied requested_by in the freeze request.",
+    "Fix the Test Cash-Out label in SHADOW mode (CaseDetail.tsx line ~109-118 / 301).",
+    "Optional: seed restricted accounts or alerts for the sample grievances; fix grammar in the freeze modal."
+  ],
+  "critical_code_review_comments": [
+    "MoneyTrail.tsx (953 lines) is over the 700-line guideline; split it into flow-map and network sub-components.",
+    "routers/system.py imports datetime inside the function; move it to module level.",
+    "Approval and grievance actions log actor='investigator' even when a checker/admin performed them. Store the real member role.",
+    "The open triage endpoints (/alerts/{id}/action, /simulate, /demo/reset) are unauthenticated by design for the demo. /demo/reset wipes all approvals and alerts. Gate it to admin before any non-demo use.",
+    "The FE bundle is 1.06 MB; consider code-splitting."
+  ],
+  "updated_files": ["/app/backend/tests/test_upgrade_regression.py", "/app/backend/tests/_helper_mode.py"],
+  "success_rate": {"backend": "31/32 tests pass (97%); 1 critical security failure", "frontend": "~95% (all requested flows work; 1 minor label bug)"},
+  "test_credentials": "/app/memory/test_credentials.md does NOT exist. I used scripts/clerk_test_ticket.py investigator|checker|admin (users maker+clerk_test@example.com, checker+clerk_test@example.com, admin+clerk_test@example.com).",
+  "seed_data_creation": "Created TEST_ grievances (deleted by id afterwards) and TEST_ freeze requests. Then ran POST /api/demo/reset (the existing suite does this too) to restore account statuses and clear approvals/alerts. Mode was left at SHADOW.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run test_upgrade_regression.py with -n0 and BACKEND_URL=<public url>. It must not run in parallel with test_engine.py, whose autouse fixture calls /demo/reset. Browser sign-in: generate a ticket in bash, then inline it in page_url as /sign-in?__clerk_ticket=...; tickets are one-time and last 10 minutes. tests/_helper_mode.py SHADOW|ENFORCE sets the mode through the checker token. Retest: anonymous clear on a frozen account, and investigator grievance unfreeze of a frozen account.",
+  "rca of the issue": "Freeze bypass: engine.apply_action('clear') unconditionally calls _set_state(..., 'CLEARED', 'active', ...) whatever the current account status, and routers/alerts.alert_action has no auth dependency. Repro: simulate pass_through -> maker freeze-request FREEZE_ACCOUNT -> checker approve (account frozen) -> anonymous POST /api/alerts/{id}/action {action:'clear'} -> 200 and the account is active. Fix: if meta.status=='frozen', return 409 (or require require_role(*CHECKER_ROLES)) for clear/monitor. The same rule applies to grievances.resolve unfreeze_and_clear when the account is frozen."
+}

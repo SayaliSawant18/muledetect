@@ -25,7 +25,7 @@ async def request_freeze(alert_id: str, body: FreezeRequestBody, member: dict = 
     targets = await engine.freeze_targets(acc) if body.action_type == "FREEZE_RING" else [acc]
     t = trace(engine.graph, acc)
     now = datetime.now(timezone.utc)
-    maker = body.requested_by or member.get("name") or member.get("email") or member["user_id"]
+    maker = member.get("name") or member.get("email") or member["user_id"]
     appr = ApprovalRequest(
         alert_id=alert_id, account_id=acc, action_type=body.action_type, target_accounts=targets,
         target_profiles=[engine.profile(x) for x in targets], requested_by=maker,

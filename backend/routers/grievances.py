@@ -15,7 +15,7 @@ from models import (
     CustomerVerification, Grievance, GrievanceCreate, GrievancePublic, GrievanceStaffView, GrievanceStatus, LookupRequest, LookupResult,
     ResolveBody,
 )
-from staff import CHECKER_ROLES, require_staff
+from staff import CHECKER_ROLES, ENV, require_staff
 
 router = APIRouter()
 
@@ -37,26 +37,42 @@ VERIFY_FAIL = "Reference and verification details do not match our records"
 
 
 def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "")
-    return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "?")
+    """Real client = the hop just before the TRUSTED_PROXY_HOPS proxies we sit behind (CDN edge + load balancer).
+    Hops further left are client-supplied and ignored, so a forged X-Forwarded-For cannot pick a fresh bucket."""
+    hops = [h.strip() for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
+    trusted = int(os.environ.get("TRUSTED_PROXY_HOPS", "0"))
+    if len(hops) > trusted:
+        return hops[-(trusted + 1)]
+    return request.client.host if request.client else "?"
 
 
-def _rate_limit(request: Request, ref: str) -> None:
-    """In-memory sliding window: max RATE_PER_MIN public lookups/submits per IP and per reference."""
+def _window(key: str, now: float) -> deque:
+    q = _hits[key]
+    while q and now - q[0] > 60:
+        q.popleft()
+    return q
+
+
+def _sweep(now: float) -> None:
+    if len(_hits) > 5000:  # bound memory: drop idle buckets
+        for k in [k for k, q in _hits.items() if not q or now - q[-1] > 60]:
+            del _hits[k]
+
+
+def _rate_limit(request: Request, ref: str) -> str:
+    """In-memory sliding window per worker: RATE_PER_MIN requests per client IP, and RATE_PER_MIN *failed*
+    verifications per reference (so the owner's own successful checks never count against them)."""
     now = time.monotonic()
-    keys = [f"ip:{_client_ip(request)}", f"ref:{ref.strip().upper()}"]
-    for k in keys:
-        q = _hits[k]
-        while q and now - q[0] > 60:
-            q.popleft()
-        if len(q) >= RATE_PER_MIN:
-            raise HTTPException(status_code=429, detail="Too many attempts. Please wait a minute and try again.")
-    for k in keys:
-        _hits[k].append(now)
+    _sweep(now)
+    ip_key, ref_key = f"ip:{_client_ip(request)}", f"fail:{ref.strip().upper()}"
+    if len(_window(ip_key, now)) >= RATE_PER_MIN or len(_window(ref_key, now)) >= RATE_PER_MIN:
+        raise HTTPException(status_code=429, detail="Too many attempts. Please wait a minute and try again.")
+    _hits[ip_key].append(now)
+    return ref_key
 
 
 def _verified(acct: dict, v: CustomerVerification) -> bool:
-    demo = os.environ.get("GRIEVANCE_DEMO_OTP", "")
+    demo = "" if ENV == "live" else os.environ.get("GRIEVANCE_DEMO_OTP", "")  # demo OTP never accepted in Live
     if v.otp_demo_code:
         return bool(demo) and hmac.compare_digest(v.otp_demo_code, demo)
     digits = "".join(c for c in acct.get("registered_mobile") or "" if c.isdigit())
@@ -66,12 +82,13 @@ def _verified(acct: dict, v: CustomerVerification) -> bool:
 
 async def _verified_ref(request: Request, body) -> tuple[dict, Optional[dict]]:
     """Rate-limited; unknown reference and wrong second factor return the same 403 (no enumeration)."""
-    _rate_limit(request, body.reference)
+    fail_key = _rate_limit(request, body.reference)
     try:
         acct, alert = await _resolve_ref(body.reference)
     except HTTPException:
-        raise HTTPException(status_code=403, detail=VERIFY_FAIL)
-    if not _verified(acct, body):
+        acct, alert = None, None
+    if acct is None or not _verified(acct, body):
+        _hits[fail_key].append(time.monotonic())
         raise HTTPException(status_code=403, detail=VERIFY_FAIL)
     return acct, alert
 
@@ -149,7 +166,12 @@ async def submit(body: GrievanceCreate, request: Request):
 
 
 @router.get("/grievances/{grievance_id}", response_model=GrievancePublic)
-async def get_public(grievance_id: str):
+async def get_public(grievance_id: str, request: Request):
+    now = time.monotonic()
+    key = f"ticket-ip:{_client_ip(request)}"
+    if len(_window(key, now)) >= 60:  # portal polls every 5s; 60/min leaves room, blocks id guessing
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a minute.")
+    _hits[key].append(now)
     g = await db[GRIEVANCES].find_one({"grievance_id": grievance_id.strip().upper()}, {"_id": 0})
     if not g:
         raise HTTPException(status_code=404, detail="Ticket not found")

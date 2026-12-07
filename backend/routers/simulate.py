@@ -11,7 +11,7 @@ from simulator.generator import simulate
 from simulator.seed import reset_sample_grievances
 from simulator.stream import stream
 
-from staff import require_staff  # noqa: E402
+from staff import CHECKER_ROLES, require_role, require_staff  # noqa: E402
 
 router = APIRouter(dependencies=[Depends(require_staff)])  # staff only
 
@@ -23,8 +23,8 @@ async def simulate_pattern(pattern: Literal["pass_through", "circular", "hub_spo
     return result
 
 
-@router.post("/reset", response_model=ResetResult)
-@router.post("/demo/reset", response_model=ResetResult)
+@router.post("/reset", response_model=ResetResult, dependencies=[Depends(require_role(*CHECKER_ROLES))])
+@router.post("/demo/reset", response_model=ResetResult, dependencies=[Depends(require_role(*CHECKER_ROLES))])
 async def demo_reset():
     stopped = await stream.stop("stopped by demo reset")
 

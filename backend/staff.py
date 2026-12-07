@@ -81,14 +81,21 @@ async def current_member(user: dict = Depends(require_user)) -> dict:
     if member is None or not member.get("role"):
         p = _clerk_profile(uid)
         role = "admin" if p["is_admin"] else ((await _granted_role(p["email"])) if p["verified"] else None) or PENDING
-        await db[USERS].update_one({"user_id": uid, "role": {"$in": [None, ""]}}, {"$set": {"role": role}})
+        await db[USERS].update_one({"user_id": uid, "role": {"$in": [None, ""]}},
+                                   {"$set": {"role": role, "email_verified": p["verified"]}})
         member = await db[USERS].find_one_and_update(
-            {"user_id": uid}, {"$setOnInsert": {"user_id": uid, "role": role, "email": p["email"], "name": p["name"]}},
+            {"user_id": uid}, {"$setOnInsert": {"user_id": uid, "role": role, "email": p["email"], "name": p["name"],
+                                                "email_verified": p["verified"]}},
             upsert=True, projection={"_id": 0}, return_document=ReturnDocument.AFTER)
     if member.get("env") != ENV:
         await db[USERS].update_one({"user_id": uid}, {"$set": {"env": ENV}})
     if member["role"] == PENDING:  # an invite / allowlist entry added after first sign-in takes effect now
-        granted = await _granted_role(member.get("email", ""))
+        if not member.get("email_verified"):  # re-check with Clerk until the email is verified
+            p = _clerk_profile(uid)
+            if p["verified"]:
+                await db[USERS].update_one({"user_id": uid}, {"$set": {"email_verified": True, "email": p["email"]}})
+                member.update(email_verified=True, email=p["email"])
+        granted = await _granted_role(member.get("email", "")) if member.get("email_verified") else None
         if granted:
             await db[USERS].update_one({"user_id": uid, "role": PENDING}, {"$set": {"role": granted}})
             member["role"] = granted
@@ -128,6 +135,9 @@ async def request_access(body: AccessRequestIn, member: dict = Depends(current_m
     if member["role"] != PENDING:
         return {"status": "already_granted", "role": member["role"]}
     now = datetime.now(timezone.utc)
+    last = member.get("access_requested_at")
+    if last and (now - (last if last.tzinfo else last.replace(tzinfo=timezone.utc))).total_seconds() < 3600:
+        return {"status": "requested", "access_requested_at": last}  # at most one request per hour
     await db[USERS].update_one({"user_id": member["user_id"]},
                                {"$set": {"access_requested_at": now, "access_note": body.note}})
     return {"status": "requested", "access_requested_at": now}
@@ -151,8 +161,8 @@ async def invite(body: InviteIn, inviter: dict = Depends(require_role(*CHECKER_R
     doc = {"email": body.email.strip().lower(), "role": body.role, "invited_by": inviter.get("email") or inviter["user_id"],
            "invited_at": datetime.now(timezone.utc)}
     await db[STAFF_INVITES].update_one({"email": doc["email"]}, {"$set": doc}, upsert=True)
-    await db[USERS].update_many({"email": {"$regex": f"^{re.escape(doc['email'])}$", "$options": "i"}, "role": PENDING},
-                                {"$set": {"role": body.role}})
+    await db[USERS].update_many({"email": {"$regex": f"^{re.escape(doc['email'])}$", "$options": "i"}, "role": PENDING,
+                                 "email_verified": True}, {"$set": {"role": body.role}})
     return doc
 
 

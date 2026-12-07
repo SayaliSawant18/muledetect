@@ -22,17 +22,21 @@ def _ip():
     return f"10.{random.randint(0, 255)}.{random.randint(0, 255)}.{random.randint(1, 254)}"
 
 
+def _xff():
+    return f"{_ip()}, 172.70.0.1, 34.8.0.1"  # real client, CDN edge, load balancer (TRUSTED_PROXY_HOPS=2)
+
+
 @pytest.fixture
 def client():
     """Signed-in investigator by default (every desk endpoint is staff-only); unique IP per test for rate limits."""
     with httpx.Client(base_url=API_URL, timeout=30.0,
-                      headers={**staff_headers("investigator"), "X-Forwarded-For": _ip()}) as c:
+                      headers={**staff_headers("investigator"), "X-Forwarded-For": _xff()}) as c:
         yield c
 
 
 @pytest.fixture
 def anon():
-    with httpx.Client(base_url=API_URL, timeout=30.0, headers={"X-Forwarded-For": _ip()}) as c:
+    with httpx.Client(base_url=API_URL, timeout=30.0, headers={"X-Forwarded-For": _xff()}) as c:
         yield c
 
 
@@ -43,7 +47,8 @@ def _mode(client, mode):
 
 @pytest.fixture(autouse=True)
 def _reset(client):
-    assert client.post("/demo/reset").status_code == 200
+    assert client.post("/demo/reset").status_code == 403  # investigators cannot wipe the desk
+    assert client.post("/demo/reset", headers=staff_headers("checker")).status_code == 200
     _mode(client, "SHADOW")
     yield
 
@@ -101,6 +106,7 @@ def test_latency_under_50ms(client):
 
 
 def test_reset_clears_everything(client):
+    client.headers.update(staff_headers("checker"))
     client.post("/simulate/hub_spoke")
     assert client.get("/alerts").json()
     body = client.post("/demo/reset").json()
@@ -592,3 +598,21 @@ def test_lookup_rate_limited_per_ip(anon):
     codes = [anon.post("/grievances/lookup", json={"reference": f"ACC-{1100 + i}", "registered_contact_last4": "0000"}
                        ).status_code for i in range(12)]
     assert codes[:10] == [403] * 10 and codes[10:] == [429, 429]
+
+
+def test_forged_forwarded_for_cannot_dodge_limit():
+    """Behind 2 trusted proxies the real client is the 3rd hop from the right; forged left-most hops are ignored."""
+    real = _ip()
+    codes = []
+    for i in range(12):
+        xff = f"{_ip()}, {real}, 172.70.0.1, 34.8.0.1"  # forged, real client, CDN edge, load balancer
+        with httpx.Client(base_url=API_URL, headers={"X-Forwarded-For": xff}) as c:
+            codes.append(c.post("/grievances/lookup", json={"reference": f"ACC-{1150 + i}",
+                                                            "registered_contact_last4": "0000"}).status_code)
+    assert codes[10:] == [429, 429], codes
+
+
+def test_failed_guesses_lock_reference_not_successful_owner_checks(anon):
+    for _ in range(10):  # owner's successful checks do not consume the per-reference failure budget
+        assert anon.post("/grievances/lookup", json={"reference": "ACC-2002", **DEMO_OTP},
+                         headers={"X-Forwarded-For": f"{_ip()}, 172.70.0.1, 34.8.0.1"}).status_code == 200

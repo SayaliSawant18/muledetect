@@ -1,0 +1,40 @@
+{
+  "summary": "Tested the security hardening on the public preview URL, both API and UI. Backend suite: 37/37 pass, run twice. The yarn build passes, and the built bundle contains no preview domain. All browser API calls go to same-origin /api. I swept every route in openapi with no token: every non-public route returns 401, and the 6 public routes (/, /health, /clerk/config, lookup, submit, ticket GET) are reachable. An allowlisted investigator gets 200 on all 15 staff GETs once data exists. I signed in a fresh Clerk user that is not on the allowlist (outsider2 via API, outsider3 via UI). It gets /me role=PENDING_ACCESS and 403 on every staff/control route, POST /me/access-request works, and the request shows in the admin user list as 'Access requested'. Invites: a checker inviting 'checker' gets 403, a maker inviting gets 403, a checker inviting 'investigator' gets 200 and the pending user is granted access straight away, and after cleanup the user is back to PENDING. Grievance lookup returns the same 403 body for: no factor, wrong last4, wrong OTP, unknown reference with correct OTP, and unknown reference with no factor. Correct OTP and correct last4 both return 200. From one IP, requests 11 and 12 get 429. UI checks: the /sign-in test-staff-access panel lists the 3 test emails. The pending screen works (request-access -> note that persists across reload, sign-out -> /sign-in), and no staff API calls are made. The /grievance portal works (OTP hint 123456, wrong code and unknown reference show the same portal-lookup-error, status card shown, appeal submitted as GRV-A590B71A, ticket tracking with SLA countdown). Admin sees all 6 tabs, and the Staff tab has the invite panel plus 5 user rows. Checker has the Staff tab with the invite panel only, 0 user rows, and the invite role choice is only Investigator. Investigator has no Staff tab and the mode switch is disabled. Regression: checker approve and reject through the UI, grievance Verify & Unfreeze (moved to RESOLVED_UNFROZEN), Shadow->Enforce->Shadow switch, and stream start/stop all work. No 4xx/5xx responses on staff pages.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/grievances/lookup, POST /api/grievances", "issue": "The per-IP limiter can be bypassed. It keys on the first X-Forwarded-For hop, which the client controls, and the ingress keeps that value. 15 lookups with a different spoofed XFF each got 15x 403 and no 429. Because the public demo OTP 123456 is shown on the page, the per-reference limit is the only real brake on enumeration, and one attacker sending forged XFF values can probe unlimited references."},
+      {"endpoint": "POST /api/grievances/lookup", "issue": "Anyone can lock a customer out. 10 wrong attempts against a reference (from any IPs) make the real owner get 429 for 60s even with the correct OTP (confirmed for ACC-1003)."},
+      {"endpoint": "GET /api/grievances/{id}", "issue": "Public and not rate-limited. Ticket ids are GRV- plus 8 hex characters, and the response exposes status and category. Low risk, but this is the only public read with no limiter."},
+      {"endpoint": "_rate_limit (_hits dict)", "issue": "Unbounded in-memory dict: a key is added for every distinct IP or reference and never removed. Each worker has its own copy, so the effective limit is 10/min x number of workers."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "TopBar (checker/admin at 1920px)", "issues": ["With the Staff tab present, labels wrap onto 2 lines: 'Live Feed', 'Shadow Mode (Read-Only Tap)', 'Enforce Mode', 'Start Stream'. It looks cramped. The investigator layout (no Staff tab) fits on one line."]},
+      {"screen": "Grievance portal appeal form / StaffView invite and role selects", "issues": ["Native <select> elements instead of the design-system Select component. This does not match the rest of the UI."]},
+      {"screen": "Approvals queue", "issues": ["The REJECTED badge is green and APPROVED is grey/neutral, which is the reverse of what users expect (may be intentional: 'customer safe')."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_engine.py", "/app/backend/tests/security_sweep.py", "/app/test_reports/pytest/pytest_results.xml"],
+  "action_items": [
+    "Rate limiter: stop trusting the client-supplied first XFF hop. Use the last hop added by the trusted ingress, or request.client, or a trusted-proxy count. Also consider an exponential lockout per (ip, reference) so customers cannot be locked out by others.",
+    "Optional: rate-limit GET /api/grievances/{id}, and evict empty deques from _hits.",
+    "Optional UX: stop the TopBar wrapping for checker/admin (shorter labels or icon-only below ~2000px)."
+  ],
+  "critical_code_review_comments": [
+    "staff.current_member pending path: after the first sign-in, _granted_role(member.email) is re-checked on every request without the 'verified' check that the first sign-in does. If a user signs up with an unverified allowlisted email, they are PENDING at first, but the next request upgrades them through the allowlist. Store the verified flag and require it again in the pending re-check. Not reproduced: the Clerk backend API creates verified emails.",
+    "POST /staff/invites runs update_many on users matched by email and promotes PENDING users without checking that email is verified. Same concern as above.",
+    "The investigator role can call POST /api/reset and /api/demo/reset (require_staff only) and wipe the shared desk. Consider require_role(checker/admin) outside demo mode.",
+    "GRIEVANCE_DEMO_OTP is a single static code shown on the public page, so the OTP factor gives no protection until real SMS is wired in. Make sure it is unset or disabled in live (ENV=='live').",
+    "/me/access-request lets a pending user overwrite access_note and access_requested_at as often as they like (no throttle). Minor."
+  ],
+  "updated_files": ["/app/backend/tests/security_sweep.py (new, manual script not collected by pytest: anon/pending/staff route sweep + invite flow)"],
+  "success_rate": {"backend": "100% (37/37 pytest; all requested hardening checks pass; 4 minor hardening gaps)", "frontend": "100% of requested flows"},
+  "seed_data_creation": "Created and then deleted: Clerk users outsider2/outsider3+clerk_test@example.com and their users docs, invite test_invitee+clerk_test@example.com, grievance GRV-A590B71A. Created 2 freeze requests, APR-D067D41E (approved, ACC-1003 frozen) and APR-7FDF552B (rejected), on demo alerts. The later pytest run's /demo/reset cleared them. faribagazi2006@gmail.com left untouched (investigator).",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Simulate patterns: pass_through|circular|hub_spoke|random. After pytest, /demo/reset leaves 0 alerts, so simulate first. UI sign-in: scripts/clerk_test_ticket.py <role>. For a pending user, use the Clerk sign_in_tokens API (see /tmp-style helper: _clerk_user + _bapi('/sign_in_tokens')). Use unique X-Forwarded-For values per lookup test. tests/security_sweep.py runs the full route auth sweep against the public URL."
+}

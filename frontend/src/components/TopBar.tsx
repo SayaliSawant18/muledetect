@@ -57,8 +57,8 @@ function ModeSwitcher({ mode, me, busy, onSetMode }: { mode?: EngineMode; me?: M
             className={cn("flex h-7 items-center gap-1.5 rounded-[6px] px-2.5 text-[12px] font-medium transition-colors disabled:cursor-default",
               active ? (o.id === "SHADOW" ? "bg-[#1F2937] text-white" : "bg-[#B45309] text-white") : "text-ink-secondary hover:text-ink")}>
             <Icon className="size-3.5" aria-hidden="true" />
-            <span className="hidden 2xl:inline">{o.label}</span>
-            <span className="2xl:hidden">{o.id === "SHADOW" ? "Shadow" : "Enforce"}</span>
+            <span className="hidden whitespace-nowrap min-[2200px]:inline">{o.label}</span>
+            <span className="whitespace-nowrap min-[2200px]:hidden">{o.id === "SHADOW" ? "Shadow" : "Enforce"}</span>
           </button>
         );
       })}
@@ -162,7 +162,7 @@ export default function TopBar({
                   )}
                 >
                   <Icon className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span>{item.label}</span>
+                  <span className="whitespace-nowrap">{item.label}</span>
                   {item.id === "approvals" && (metrics?.pending_approvals ?? 0) > 0 && (
                     <span data-testid="nav-approvals-badge" className="rounded-[6px] bg-[#B45309] px-1.5 py-px font-mono text-[11px] font-semibold text-white tabular-nums">
                       {metrics?.pending_approvals}
@@ -210,7 +210,7 @@ export default function TopBar({
               )}
               aria-hidden="true"
             />
-            <span>{running ? "Stream Live" : "Start Stream"}</span>
+            <span className="whitespace-nowrap">{running ? "Stream Live" : "Start Stream"}</span>
             {running ? (
               <Square className="size-3 fill-current opacity-80" aria-hidden="true" />
             ) : (

@@ -8,6 +8,7 @@ import requests
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from pymongo import ReturnDocument
+from starlette.concurrency import run_in_threadpool
 
 from clerk_auth import require_user
 from db import STAFF_INVITES, USERS, db
@@ -79,7 +80,7 @@ async def current_member(user: dict = Depends(require_user)) -> dict:
     uid = user["user_id"]
     member = await db[USERS].find_one({"user_id": uid}, {"_id": 0})
     if member is None or not member.get("role"):
-        p = _clerk_profile(uid)
+        p = await run_in_threadpool(_clerk_profile, uid)
         role = "admin" if p["is_admin"] else ((await _granted_role(p["email"])) if p["verified"] else None) or PENDING
         await db[USERS].update_one({"user_id": uid, "role": {"$in": [None, ""]}},
                                    {"$set": {"role": role, "email_verified": p["verified"]}})
@@ -91,7 +92,7 @@ async def current_member(user: dict = Depends(require_user)) -> dict:
         await db[USERS].update_one({"user_id": uid}, {"$set": {"env": ENV}})
     if member["role"] == PENDING:  # an invite / allowlist entry added after first sign-in takes effect now
         if not member.get("email_verified"):  # re-check with Clerk until the email is verified
-            p = _clerk_profile(uid)
+            p = await run_in_threadpool(_clerk_profile, uid)
             if p["verified"]:
                 await db[USERS].update_one({"user_id": uid}, {"$set": {"email_verified": True, "email": p["email"]}})
                 member.update(email_verified=True, email=p["email"])

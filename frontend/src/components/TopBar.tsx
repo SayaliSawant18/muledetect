@@ -241,17 +241,19 @@ export default function TopBar({
             <span className="hidden xl:inline">Guide</span>
           </Button>
 
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={busy.reset}
-            onClick={() => setConfirmReset(true)}
-            data-testid="reset-demo-button"
-            title="Reset demo alerts and simulated rings"
-          >
-            <RotateCcw className="size-3.5" aria-hidden="true" />
-            <span className="hidden xl:inline">Reset</span>
-          </Button>
+          {me?.can_approve && (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy.reset}
+              onClick={() => setConfirmReset(true)}
+              data-testid="reset-demo-button"
+              title="Reset demo alerts and simulated rings (Checker/Admin only)"
+            >
+              <RotateCcw className="size-3.5" aria-hidden="true" />
+              <span className="hidden xl:inline">Reset</span>
+            </Button>
+          )}
 
           <div className="ml-1 flex items-center gap-2 border-l border-line pl-3" data-testid="staff-identity">
             <div className="hidden text-right leading-tight 2xl:block">

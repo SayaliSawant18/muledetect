@@ -1,0 +1,33 @@
+{
+  "summary": "Re-checked the follow-up fixes from iteration_2. API calls went through the public preview URL; tests that needed many distinct client IPs went to localhost with a crafted XFF chain. All 8 requested items pass. (1) 12 public lookups, each with a different forged X-Forwarded-For and a wrong OTP, returned 10x403 then 429, 429, so forged XFF no longer bypasses the limit. (2) Per reference, from distinct simulated clients: 12 correct-OTP lookups on ACC-2006 all returned 200, because successes are not counted. 10 failures on ACC-2007 locked that reference (429 even with the correct OTP), while ACC-2008 still returned 200. (3) GET /api/grievances/{id} from the public URL: 60 requests returned 200 and requests 61 and 62 returned 429, even with forged XFF. In the UI the portal's 5s ticket polling returned 200 four times in 16s. (4) /api/demo/reset and /api/reset: anonymous 401, investigator 403, checker 200, admin 200. In the UI, admin Reset shows a success toast. Investigator Reset shows the error toast 'Reset failed / Not allowed for your staff role'. (5) Pending outsider4: I set its Mongo doc to an allowlisted email with email_verified=false. The Clerk re-check replaced the email with the real verified Clerk email and the user stayed PENDING. A checker invite did not promote the unverified doc. Regression: after setting verified=true, an invite by a checker gave investigator access at once (/me role investigator, /alerts 200). (6) A second POST /me/access-request returned 'requested' with the original timestamp, and the note was not overwritten. (7) At 1920px the admin TopBar fits on one 56px line with the Shadow/Enforce labels and no wrapping. (8) Backend pytest: 39/39 pass, run twice. Public /grievance end-to-end with OTP 123456 works: lookup on ALT-38E5AE77FA, appeal submitted as GRV-27019559, ticket tracked with the SLA countdown and no 4xx/5xx.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/grievances/lookup", "issue": "Lockout by design is still possible: 10 failed guesses against a reference (from any IPs) give the real owner 429 for 60s even with a correct factor. The review request accepts this; listed only for awareness."},
+      {"endpoint": "POST /api/me/access-request", "issue": "Cosmetic: the first response returns a timestamp with microseconds (.421312), but the repeat returns the value stored in Mongo with millisecond precision (.421000). The throttle itself works."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Investigator TopBar", "issues": ["The Reset button is still shown to investigators, who always get a 403 error toast. Hiding or disabling it for the investigator role would be cleaner (the error toast is acceptable per the request)."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_engine.py", "/app/backend/tests/iter3_probe.py", "/app/backend/tests/security_sweep.py"],
+  "action_items": [
+    "Optional: hide or disable the TopBar Reset button for the investigator role.",
+    "Optional: staff._clerk_profile uses blocking requests.get inside async current_member. For a PENDING user whose email is unverified, this now runs on every request and can block the event loop for up to 10s. Use httpx.AsyncClient or run_in_threadpool, and/or cache the re-check for a short time."
+  ],
+  "critical_code_review_comments": [
+    "staff.current_member: _clerk_profile is synchronous (requests.get, timeout 10s) and is called on every request from a pending, unverified user. This blocks the single uvicorn worker. Make it async or throttle it.",
+    "grievances._client_ip: with TRUSTED_PROXY_HOPS=2, a request that reaches the backend through fewer than 2 proxies, or with no XFF header, falls back to request.client.host. Correct for this ingress, but the value must match the production ingress chain, which may differ from preview. Verify in live.",
+    "The rate-limit buckets are in memory and per worker. This is fine with --workers 1, but production with more workers or replicas multiplies the limit."
+  ],
+  "updated_files": ["/app/backend/tests/iter3_probe.py (new manual probe script, not collected by pytest: python tests/iter3_probe.py [xff|ref|ticket|reset|pending|all])"],
+  "success_rate": {"backend": "100% (39/39 pytest; 10/10 probe checks, where the 1 reported failure was only a timestamp-precision assertion artefact)", "frontend": "100% of requested flows"},
+  "seed_data_creation": "Created and deleted: Clerk user outsider4+clerk_test@example.com plus its users doc and invite; grievance GRV-27019559. I simulated one pass_through ring (ALT-38E5AE77FA/ACC-1192), and the later pytest run's demo/reset cleared it. faribagazi2006@gmail.com was not touched (still investigator).",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Public-URL limit tests use up the container IP's lookup bucket (10/min) and ticket bucket (60/min). Wait 60s before UI portal tests from the same IP; the browser tool seems to use a different IP. For per-reference tests, use localhost:8001 with XFF '<fake>, 172.70.0.1, 34.8.0.1'. ACC-2006 has no restriction, so it shows no appeal form; simulate a ring first to get a flagged reference for appeal tests."
+}

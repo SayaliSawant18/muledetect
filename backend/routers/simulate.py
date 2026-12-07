@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from db import ACCOUNTS, ACTIONS, ALERTS, APPROVALS, TRANSACTIONS, db
 from engine.pipeline import engine, flush_queue
@@ -11,7 +11,9 @@ from simulator.generator import simulate
 from simulator.seed import reset_sample_grievances
 from simulator.stream import stream
 
-router = APIRouter()
+from staff import require_staff  # noqa: E402
+
+router = APIRouter(dependencies=[Depends(require_staff)])  # staff only
 
 
 @router.post("/simulate/{pattern}", response_model=SimulateResult)
@@ -21,6 +23,7 @@ async def simulate_pattern(pattern: Literal["pass_through", "circular", "hub_spo
     return result
 
 
+@router.post("/reset", response_model=ResetResult)
 @router.post("/demo/reset", response_model=ResetResult)
 async def demo_reset():
     stopped = await stream.stop("stopped by demo reset")

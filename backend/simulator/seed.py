@@ -62,6 +62,9 @@ async def ensure_profiles() -> None:
     now = datetime.now(timezone.utc)
     for a in _profile_accounts(now):
         await db[ACCOUNTS].update_one({"account_id": a["account_id"]}, {"$setOnInsert": a}, upsert=True)
+    async for a in db[ACCOUNTS].find({"registered_mobile": None}, {"account_id": 1}):
+        mobile = f"+91 9{random.randint(100000000, 999999999)}"
+        await db[ACCOUNTS].update_one({"_id": a["_id"]}, {"$set": {"registered_mobile": mobile}})
     if not await db[ACCOUNTS].count_documents({"is_blacklisted": True}, limit=1):
         mules = await db[ACCOUNTS].find({"is_mule_truth": True}, {"account_id": 1}).sort("account_id", 1).to_list(3)
         for m, (src, why) in zip(mules, BLACKLIST_HITS):

@@ -315,8 +315,8 @@ export default function Desk() {
         <ApprovalsView me={meQ.data} now={now} onOpenCase={inspectAccount} />
       ) : tab === "grievances" ? (
         <GrievancesDesk now={now} onOpenCase={inspectAccount} />
-      ) : tab === "staff" && meQ.data?.can_manage_users ? (
-        <StaffView />
+      ) : tab === "staff" && meQ.data?.can_invite ? (
+        <StaffView me={meQ.data} />
       ) : tab === "feed" ? (
         <LiveFeedView
           txns={poll.feed.data ?? []}

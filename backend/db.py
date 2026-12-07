@@ -16,6 +16,7 @@ SETTINGS = "settings"
 APPROVALS = "approvals"
 GRIEVANCES = "grievances"
 USERS = "users"
+STAFF_INVITES = "staff_invites"
 
 INDEXES.update(
     {
@@ -46,5 +47,6 @@ INDEXES.update(
             IndexModel([("status", ASCENDING), ("created_at", DESCENDING)], name="status_at"),
         ],
         USERS: [IndexModel([("user_id", ASCENDING)], name="user_id", unique=True)],
+        STAFF_INVITES: [IndexModel([("email", ASCENDING)], name="email", unique=True)],
     }
 )

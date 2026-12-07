@@ -87,6 +87,17 @@ def staff_headers(role: str) -> dict:
     return {"Authorization": f"Bearer {tok}"}
 
 
+def raw_token(email: str) -> dict:
+    """Bearer for a Clerk user WITHOUT forcing an app role (exercises first sign-in onboarding)."""
+    uid = _clerk_user(email)
+    sid = _bapi("/sessions", {"user_id": uid})["id"]
+    return {"Authorization": "Bearer " + _bapi(f"/sessions/{sid}/tokens", {"expires_in_seconds": 600})["jwt"]}, uid
+
+
+def mongo():
+    return _MongoClient(os.environ["MONGO_URL"])[os.environ["DB_NAME"]]
+
+
 @pytest.fixture
 def maker():
     return staff_headers("investigator")

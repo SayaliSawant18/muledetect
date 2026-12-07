@@ -51,6 +51,7 @@ class AccountPublic(BaseModel):
 
 
 class Account(AccountPublic):
+    registered_mobile: Optional[str] = None  # used only for customer self-service verification
     """Stored shape. is_mule_truth is hidden ground truth — never returned by the API."""
 
     is_mule_truth: bool = False
@@ -389,7 +390,13 @@ class Grievance(BaseModel):
     seed: bool = False
 
 
-class GrievanceCreate(BaseModel):
+class CustomerVerification(BaseModel):
+    """Second factor for the public portal: last 4 digits of the registered mobile, or the (demo) SMS OTP."""
+    registered_contact_last4: Optional[str] = Field(default=None, pattern=r"^\d{4}$")
+    otp_demo_code: Optional[str] = Field(default=None, pattern=r"^\d{6}$")
+
+
+class GrievanceCreate(CustomerVerification):
     reference: str = Field(min_length=3, max_length=40)  # account_id or alert_id
     customer_name: str = Field(min_length=2, max_length=120)
     contact_info: str = Field(min_length=5, max_length=120)
@@ -418,7 +425,7 @@ class GrievanceStaffView(Grievance):
     alert_score: Optional[int] = None
 
 
-class LookupRequest(BaseModel):
+class LookupRequest(CustomerVerification):
     reference: str = Field(min_length=3, max_length=40)
 
 

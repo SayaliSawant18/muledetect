@@ -47,30 +47,64 @@ function TicketCard({ g, now }: { g: GrievancePublic; now: number }) {
   );
 }
 
-function LookupPanel({ onFound }: { onFound: (r: LookupResult) => void }) {
+export type Verification = { registered_contact_last4?: string; otp_demo_code?: string };
+
+function LookupPanel({ onFound }: { onFound: (r: LookupResult, v: Verification) => void }) {
   const [ref, setRef] = useState("");
+  const [method, setMethod] = useState<"last4" | "otp">("last4");
+  const [code, setCode] = useState("");
+  const [otpSent, setOtpSent] = useState(false);
+  const need = method === "last4" ? 4 : 6;
+  const v: Verification = method === "last4" ? { registered_contact_last4: code } : { otp_demo_code: code };
   const m = useMutation({
-    mutationFn: () => apiPost<LookupResult>("/grievances/lookup", { reference: ref.trim() }),
-    onSuccess: onFound,
+    mutationFn: () => apiPost<LookupResult>("/grievances/lookup", { reference: ref.trim(), ...v }),
+    onSuccess: (r) => onFound(r, v),
   });
+  const ready = ref.trim().length >= 3 && code.length === need;
   return (
     <Surface className="p-6">
       <h2 className="text-[15px] font-semibold text-ink">1. Check your account status</h2>
-      <p className="mt-1 text-[13px] text-ink-secondary">Enter your account number (e.g. ACC-2001) or the case reference from the bank SMS.</p>
+      <p className="mt-1 text-[13px] text-ink-secondary">Enter your account number (e.g. ACC-2001) or the case reference from the bank SMS, then verify it is you.</p>
       <form
-        className="mt-4 flex gap-2"
+        className="mt-4 space-y-3"
         onSubmit={(e) => {
           e.preventDefault();
-          if (ref.trim().length >= 3) m.mutate();
+          if (ready) m.mutate();
         }}
       >
         <input data-testid="portal-reference-input" value={ref} onChange={(e) => setRef(e.target.value)} placeholder="ACC-2001 or ALT-..." className={inputCls} />
-        <Button type="submit" variant="primary" size="md" className="h-10" loading={m.isPending} data-testid="portal-lookup-button">
-          <Search className="size-4" aria-hidden="true" />
-          Check
-        </Button>
+        <div className="flex gap-1 rounded-[6px] bg-subtle p-0.5 text-[12.5px]" role="group" aria-label="Verification method">
+          {(["last4", "otp"] as const).map((k) => (
+            <button key={k} type="button" data-testid={`verify-method-${k}`} aria-pressed={method === k}
+              onClick={() => { setMethod(k); setCode(""); }}
+              className={`h-8 flex-1 rounded-[6px] font-medium ${method === k ? "bg-surface text-ink shadow-sm" : "text-ink-secondary"}`}>
+              {k === "last4" ? "Last 4 digits of registered mobile" : "One-time SMS code"}
+            </button>
+          ))}
+        </div>
+        {method === "otp" && (
+          <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
+            <Button type="button" variant="secondary" size="sm" disabled={ref.trim().length < 3} onClick={() => setOtpSent(true)} data-testid="send-otp-button">
+              {otpSent ? "Resend code" : "Send code to registered mobile"}
+            </Button>
+            {otpSent && (
+              <span className="rounded-[6px] border border-[#FDE68A] bg-[#FFFBEB] px-2 py-1 text-[#92400E]" data-testid="demo-otp-hint">
+                Demo only: no real SMS is sent. Use simulated OTP <strong className="font-mono">123456</strong>.
+              </span>
+            )}
+          </div>
+        )}
+        <div className="flex gap-2">
+          <input data-testid="portal-verification-input" value={code} inputMode="numeric" maxLength={need}
+            onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, need))}
+            placeholder={method === "last4" ? "e.g. 4821" : "6-digit code"} className={inputCls} />
+          <Button type="submit" variant="primary" size="md" className="h-10" disabled={!ready} loading={m.isPending} data-testid="portal-lookup-button">
+            <Search className="size-4" aria-hidden="true" />
+            Check
+          </Button>
+        </div>
       </form>
-      {m.isError && <div className="mt-3"><ErrorBanner testId="portal-lookup-error" title="Not found" detail={describeApiError(m.error, "look up this reference")} /></div>}
+      {m.isError && <div className="mt-3"><ErrorBanner testId="portal-lookup-error" title="Could not verify" detail={describeApiError(m.error, "look up this reference")} /></div>}
     </Surface>
   );
 }
@@ -107,11 +141,11 @@ function StatusPanel({ r, now }: { r: LookupResult; now: number }) {
   );
 }
 
-function AppealForm({ reference, onSubmitted }: { reference: string; onSubmitted: (g: GrievancePublic) => void }) {
+function AppealForm({ reference, verification, onSubmitted }: { reference: string; verification: Verification; onSubmitted: (g: GrievancePublic) => void }) {
   const [form, setForm] = useState({ customer_name: "", contact_info: "", category: "LEGITIMATE_MERCHANT_SETTLEMENT" as GrievanceCategory, explanation: "", supporting_reference: "" });
   const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => setForm({ ...form, [k]: e.target.value });
   const m = useMutation({
-    mutationFn: () => apiPost<GrievancePublic>("/grievances", { reference, ...form, supporting_reference: form.supporting_reference || null }),
+    mutationFn: () => apiPost<GrievancePublic>("/grievances", { reference, ...verification, ...form, supporting_reference: form.supporting_reference || null }),
     onSuccess: onSubmitted,
   });
   const valid = form.customer_name.length >= 2 && form.contact_info.length >= 5 && form.explanation.length >= 10;
@@ -170,6 +204,7 @@ function TrackPanel({ ticketId, setTicketId, now }: { ticketId: string; setTicke
 export default function GrievancePortal() {
   const now = useNow();
   const [result, setResult] = useState<LookupResult | null>(null);
+  const [verification, setVerification] = useState<Verification>({});
   const [ticketId, setTicketId] = useState("");
   const [submitted, setSubmitted] = useState<GrievancePublic | null>(null);
 
@@ -192,10 +227,10 @@ export default function GrievancePortal() {
             Genuine customers get a fast, fair review. No account is ever frozen without a bank officer&apos;s approval.
           </p>
         </div>
-        <LookupPanel onFound={(r) => { setResult(r); setSubmitted(null); }} />
+        <LookupPanel onFound={(r, v) => { setResult(r); setVerification(v); setSubmitted(null); }} />
         {result && <StatusPanel r={result} now={now} />}
         {result && result.restriction_status !== "NO_RESTRICTION" && !submitted && (
-          <AppealForm reference={result.account_id} onSubmitted={(g) => { setSubmitted(g); setTicketId(g.grievance_id); }} />
+          <AppealForm reference={result.account_id} verification={verification} onSubmitted={(g) => { setSubmitted(g); setTicketId(g.grievance_id); }} />
         )}
         {submitted && (
           <Surface className="border-[#A7F3D0] bg-[#ECFDF5] p-5" testId="appeal-success">

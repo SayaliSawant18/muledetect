@@ -1,7 +1,34 @@
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { SignIn, SignUp } from "@clerk/react";
 import { ShieldCheck } from "lucide-react";
 import { BrandMark } from "@/components/ds/primitives";
+import { API_BASE } from "@/lib/api";
+
+const TEST_ACCOUNTS = [
+  ["Investigator (Maker)", "maker+clerk_test@example.com"],
+  ["Checker (Bank-Authorized Officer)", "checker+clerk_test@example.com"],
+  ["Admin", "admin+clerk_test@example.com"],
+];
+
+/** Shown only on the Clerk development instance (pk_test_): these allowlisted test accounts cannot exist in production. */
+function TestAccess() {
+  const [dev, setDev] = useState(false);
+  useEffect(() => {
+    fetch(`${API_BASE}/clerk/config`).then((r) => r.json()).then((c) => setDev(String(c.publishable_key).startsWith("pk_test_"))).catch(() => {});
+  }, []);
+  if (!dev) return null;
+  return (
+    <details className="w-full max-w-[400px] rounded-[6px] border border-line bg-surface px-4 py-3 text-[12.5px] text-ink-secondary" data-testid="test-staff-access">
+      <summary className="cursor-pointer font-medium text-ink">Evaluator test staff access (preview only)</summary>
+      <p className="mt-2">Only allowlisted accounts reach the desk. Other sign-ups wait for bank admin approval.</p>
+      <ul className="mt-2 space-y-1 font-mono text-[12px] text-ink">
+        {TEST_ACCOUNTS.map(([role, email]) => <li key={email}><span className="font-sans text-ink-muted">{role}:</span> {email}</li>)}
+      </ul>
+      <p className="mt-2">Password <span className="font-mono text-ink">Test-pass-12345!</span>. If asked for an email code, use <span className="font-mono text-ink">424242</span>.</p>
+    </details>
+  );
+}
 
 export default function StaffAuthPage({ mode }: { mode: "sign-in" | "sign-up" }) {
   return (
@@ -34,6 +61,7 @@ export default function StaffAuthPage({ mode }: { mode: "sign-in" | "sign-up" })
         ) : (
           <SignUp routing="path" path="/sign-up" signInUrl="/sign-in" />
         )}
+        <TestAccess />
         <Link to="/grievance" className="text-[13px] font-medium text-accent hover:underline lg:hidden">
           Customer? Check your account status
         </Link>

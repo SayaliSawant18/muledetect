@@ -1,17 +1,21 @@
 """Customer grievance & account review (false-positive resolution). Public lookup/submit; staff review/resolve."""
 
+import hmac
+import os
+import time
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from db import ACCOUNTS, ALERTS, GRIEVANCES, db
 from engine.pipeline import engine
 from models import (
-    Grievance, GrievanceCreate, GrievancePublic, GrievanceStaffView, GrievanceStatus, LookupRequest, LookupResult,
+    CustomerVerification, Grievance, GrievanceCreate, GrievancePublic, GrievanceStaffView, GrievanceStatus, LookupRequest, LookupResult,
     ResolveBody,
 )
-from staff import CHECKER_ROLES, current_member
+from staff import CHECKER_ROLES, require_staff
 
 router = APIRouter()
 
@@ -25,6 +29,51 @@ PLAIN = {  # customer-safe wording: never exposes scores, formulas or watchlist 
 }
 RESOLVE_STATUS = {"start_review": "UNDER_REVIEW", "unfreeze_and_clear": "RESOLVED_UNFROZEN",
                   "request_kyc": "ADDITIONAL_INFO_REQUIRED", "uphold_restriction": "REJECTED"}
+
+
+RATE_PER_MIN = 10
+_hits: dict[str, deque] = defaultdict(deque)
+VERIFY_FAIL = "Reference and verification details do not match our records"
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "?")
+
+
+def _rate_limit(request: Request, ref: str) -> None:
+    """In-memory sliding window: max RATE_PER_MIN public lookups/submits per IP and per reference."""
+    now = time.monotonic()
+    keys = [f"ip:{_client_ip(request)}", f"ref:{ref.strip().upper()}"]
+    for k in keys:
+        q = _hits[k]
+        while q and now - q[0] > 60:
+            q.popleft()
+        if len(q) >= RATE_PER_MIN:
+            raise HTTPException(status_code=429, detail="Too many attempts. Please wait a minute and try again.")
+    for k in keys:
+        _hits[k].append(now)
+
+
+def _verified(acct: dict, v: CustomerVerification) -> bool:
+    demo = os.environ.get("GRIEVANCE_DEMO_OTP", "")
+    if v.otp_demo_code:
+        return bool(demo) and hmac.compare_digest(v.otp_demo_code, demo)
+    digits = "".join(c for c in acct.get("registered_mobile") or "" if c.isdigit())
+    return bool(v.registered_contact_last4) and len(digits) >= 4 and hmac.compare_digest(
+        v.registered_contact_last4, digits[-4:])
+
+
+async def _verified_ref(request: Request, body) -> tuple[dict, Optional[dict]]:
+    """Rate-limited; unknown reference and wrong second factor return the same 403 (no enumeration)."""
+    _rate_limit(request, body.reference)
+    try:
+        acct, alert = await _resolve_ref(body.reference)
+    except HTTPException:
+        raise HTTPException(status_code=403, detail=VERIFY_FAIL)
+    if not _verified(acct, body):
+        raise HTTPException(status_code=403, detail=VERIFY_FAIL)
+    return acct, alert
 
 
 def _mask(name: str) -> str:
@@ -48,8 +97,8 @@ def _public(g: dict) -> GrievancePublic:
 
 
 @router.post("/grievances/lookup", response_model=LookupResult)
-async def lookup(body: LookupRequest):
-    acct, alert = await _resolve_ref(body.reference)
+async def lookup(body: LookupRequest, request: Request):
+    acct, alert = await _verified_ref(request, body)
     st = engine.graph.accounts.get(acct["account_id"], {}).get("status", acct.get("status", "active"))
     a_st = alert["status"] if alert else None
     if st == "frozen":
@@ -84,14 +133,14 @@ async def lookup(body: LookupRequest):
 
 
 @router.post("/grievances", response_model=GrievancePublic)
-async def submit(body: GrievanceCreate):
-    acct, alert = await _resolve_ref(body.reference)
+async def submit(body: GrievanceCreate, request: Request):
+    acct, alert = await _verified_ref(request, body)
     if await db[GRIEVANCES].count_documents({"account_id": acct["account_id"],
                                              "status": {"$in": ["SUBMITTED", "UNDER_REVIEW",
                                                                 "ADDITIONAL_INFO_REQUIRED"]}}, limit=1):
         raise HTTPException(status_code=409, detail="A review request for this account is already open")
     now = datetime.now(timezone.utc)
-    g = Grievance(account_id=acct["account_id"], alert_id=alert["alert_id"] if alert else None,
+    g = Grievance(account_id=acct["account_id"], alert_id=alert["alert_id"] if alert else None,  # noqa: E501
                   customer_name=body.customer_name, contact_info=body.contact_info, category=body.category,
                   explanation=body.explanation, supporting_reference=body.supporting_reference,
                   sla_deadline=now + timedelta(hours=SLA_HOURS), created_at=now, updated_at=now)
@@ -108,7 +157,7 @@ async def get_public(grievance_id: str):
 
 
 @router.get("/grievances", response_model=list[GrievanceStaffView])
-async def list_staff(status: Optional[GrievanceStatus] = None, _: dict = Depends(current_member)):
+async def list_staff(status: Optional[GrievanceStatus] = None, _: dict = Depends(require_staff)):
     q = {"status": status} if status else {}
     gs = await db[GRIEVANCES].find(q, {"_id": 0}).sort("sla_deadline", 1).to_list(200)
     ids = list({g["account_id"] for g in gs})
@@ -126,7 +175,7 @@ async def list_staff(status: Optional[GrievanceStatus] = None, _: dict = Depends
 
 
 @router.post("/grievances/{grievance_id}/resolve", response_model=GrievancePublic)
-async def resolve(grievance_id: str, body: ResolveBody, member: dict = Depends(current_member)):
+async def resolve(grievance_id: str, body: ResolveBody, member: dict = Depends(require_staff)):
     g = await db[GRIEVANCES].find_one({"grievance_id": grievance_id}, {"_id": 0})
     if not g:
         raise HTTPException(status_code=404, detail="Ticket not found")

@@ -145,7 +145,7 @@ export default function TopBar({
           </button>
 
           <nav className="flex items-center gap-1" aria-label="Primary navigation">
-            {NAV_ITEMS.filter((i) => i.id !== "staff" || me?.can_manage_users).map((item) => {
+            {NAV_ITEMS.filter((i) => i.id !== "staff" || me?.can_invite).map((item) => {
               const active = tab === item.id;
               const Icon = item.icon;
               return (

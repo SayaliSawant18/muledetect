@@ -7,6 +7,7 @@ import Desk from "@/pages/Desk";
 import NotFound from "@/pages/NotFound";
 import GrievancePortal from "@/pages/GrievancePortal";
 import StaffAuthPage from "@/pages/StaffAuthPage";
+import AccessPending from "@/pages/AccessPending";
 import { setTokenGetter } from "@/lib/api";
 
 function TokenBridge() {
@@ -18,7 +19,9 @@ function TokenBridge() {
 function StaffOnly({ children }: { children: React.ReactNode }) {
   return (
     <>
-      <Show when="signed-in">{children}</Show>
+      <Show when="signed-in">
+        <AccessPending>{children}</AccessPending>
+      </Show>
       <Show when="signed-out">
         <Navigate to="/sign-in" replace />
       </Show>

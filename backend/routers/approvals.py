@@ -9,13 +9,13 @@ from db import ACTIONS, ALERTS, APPROVALS, db
 from engine.pipeline import engine
 from engine.recovery import trace
 from models import Action, ApprovalRequest, ApprovalStatus, DecisionBody, DecisionResult, FreezeRequestBody
-from staff import CHECKER_ROLES, current_member, require_role
+from staff import CHECKER_ROLES, require_staff, require_role
 
 router = APIRouter()
 
 
 @router.post("/alerts/{alert_id}/freeze-request", response_model=ApprovalRequest)
-async def request_freeze(alert_id: str, body: FreezeRequestBody, member: dict = Depends(current_member)):
+async def request_freeze(alert_id: str, body: FreezeRequestBody, member: dict = Depends(require_staff)):
     alert = await db[ALERTS].find_one({"alert_id": alert_id}, {"_id": 0, "subgraph": 0})
     if not alert:
         raise HTTPException(status_code=404, detail="alert not found")
@@ -45,7 +45,7 @@ async def request_freeze(alert_id: str, body: FreezeRequestBody, member: dict = 
 
 
 @router.get("/approvals", response_model=list[ApprovalRequest])
-async def list_approvals(status: Optional[ApprovalStatus] = None, _: dict = Depends(current_member)):
+async def list_approvals(status: Optional[ApprovalStatus] = None, _: dict = Depends(require_staff)):
     q = {"status": status} if status else {}
     docs = await db[APPROVALS].find(q, {"_id": 0}).sort("requested_at", -1).to_list(200)
     return [ApprovalRequest(**d) for d in docs]

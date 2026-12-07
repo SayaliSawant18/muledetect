@@ -5,7 +5,11 @@ function resolveBackendBase(raw: string | undefined): string {
   return `${url.replace(/\/+$/, "")}/api`;
 }
 
-export const API_BASE = resolveBackendBase(import.meta.env.VITE_BACKEND_URL as string | undefined);
+// Same-origin "/api" by default. Override at build time (VITE_BACKEND_URL) or at runtime (window.MULEDETECT_API_URL).
+export const API_BASE = resolveBackendBase(
+  (window as { MULEDETECT_API_URL?: string }).MULEDETECT_API_URL ??
+    (import.meta.env.VITE_BACKEND_URL as string | undefined),
+);
 
 export class ApiError extends Error {
   status: number;

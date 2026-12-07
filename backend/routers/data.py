@@ -1,11 +1,13 @@
 """Read endpoints: recent transactions, account profile, basic stats."""
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from db import ACCOUNTS, TRANSACTIONS, db
 from models import AccountDetail, AccountPublic, BasicStats, TransactionView
 
-router = APIRouter()
+from staff import require_staff  # noqa: E402
+
+router = APIRouter(dependencies=[Depends(require_staff)])  # staff only
 
 
 async def _with_names(txns: list[dict]) -> list[TransactionView]:

@@ -409,7 +409,10 @@ export interface LookupResult {
 
 export interface Me {
   user_id: string;
-  role: "admin" | "checker" | "investigator";
+  role: "admin" | "checker" | "investigator" | "PENDING_ACCESS";
+  is_pending: boolean;
+  can_invite: boolean;
+  access_requested_at: string | null;
   role_label: string;
   email: string | null;
   name: string | null;
@@ -420,6 +423,8 @@ export interface Me {
 export interface StaffUser {
   user_id: string;
   role: string;
+  access_requested_at?: string;
+  access_note?: string;
   email?: string;
   name?: string;
 }

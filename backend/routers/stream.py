@@ -2,12 +2,14 @@
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from models import HeartbeatResponse, StreamStatus
 from simulator.stream import stream
 
-router = APIRouter()
+from staff import require_staff  # noqa: E402
+
+router = APIRouter(dependencies=[Depends(require_staff)])  # staff only
 
 
 def _status() -> StreamStatus:

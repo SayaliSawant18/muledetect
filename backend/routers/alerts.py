@@ -17,7 +17,9 @@ from models import (
 )
 from simulator.generator import attempt_cashout
 
-router = APIRouter()
+from staff import require_staff  # noqa: E402
+
+router = APIRouter(dependencies=[Depends(require_staff)])  # staff only
 
 
 async def _views(docs: list[dict], recent: Optional[int]) -> list[AlertView]:

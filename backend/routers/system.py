@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from db import ACCOUNTS, ACTIONS, db
 from engine.pipeline import MODE_TEXT, engine
 from models import Action, BlacklistRequest, ModeRequest, ModeStatus
-from staff import CHECKER_ROLES, current_member, require_role
+from staff import CHECKER_ROLES, require_role, require_staff
 
 router = APIRouter()
 
@@ -17,7 +17,7 @@ def _status() -> ModeStatus:
                       changed_by=engine.mode_changed_by)
 
 
-@router.get("/system/mode", response_model=ModeStatus)
+@router.get("/system/mode", response_model=ModeStatus, dependencies=[Depends(require_staff)])
 async def get_mode():
     return _status()
 
@@ -29,7 +29,7 @@ async def set_mode(body: ModeRequest, member: dict = Depends(require_role(*CHECK
 
 
 @router.post("/accounts/{account_id}/blacklist")
-async def set_blacklist(account_id: str, body: BlacklistRequest, member: dict = Depends(current_member)):
+async def set_blacklist(account_id: str, body: BlacklistRequest, member: dict = Depends(require_staff)):
     meta = engine.graph.accounts.get(account_id)
     if meta is None:
         raise HTTPException(status_code=404, detail="account not found")

@@ -9,7 +9,31 @@ from engine.features import extract
 from engine.graph import TxnGraph
 from engine.recovery import trace
 from engine.scorer import score
-from tests.conftest import staff_headers
+import random
+
+import httpx
+
+from tests.conftest import API_URL, mongo, raw_token, staff_headers
+
+DEMO_OTP = {"otp_demo_code": "123456"}
+
+
+def _ip():
+    return f"10.{random.randint(0, 255)}.{random.randint(0, 255)}.{random.randint(1, 254)}"
+
+
+@pytest.fixture
+def client():
+    """Signed-in investigator by default (every desk endpoint is staff-only); unique IP per test for rate limits."""
+    with httpx.Client(base_url=API_URL, timeout=30.0,
+                      headers={**staff_headers("investigator"), "X-Forwarded-For": _ip()}) as c:
+        yield c
+
+
+@pytest.fixture
+def anon():
+    with httpx.Client(base_url=API_URL, timeout=30.0, headers={"X-Forwarded-For": _ip()}) as c:
+        yield c
 
 
 def _mode(client, mode):
@@ -115,14 +139,14 @@ def test_triage_actions_and_blocked_cashout(client):
     assert r["alert"]["status"] == "CLEARED" and r["alert"]["score"] == a["score"]
 
 
-def test_freeze_ring_requires_checker_approval(client, maker, checker):
+def test_freeze_ring_requires_checker_approval(client, anon, maker, checker):
     a = _top_alert(client, client.post("/simulate/hub_spoke").json())
     aid, acc = a["alert_id"], a["account_id"]
     assert client.post(f"/alerts/{aid}/action", json={"action": "freeze_ring"}).status_code == 422  # no instant freeze
     preview = client.get(f"/alerts/{aid}/freeze-preview").json()
     assert preview["targets"][0] == acc and len(preview["target_profiles"]) == len(preview["targets"])
     body = {"action_type": "FREEZE_RING", "justification_note": "Hub with shared device, 8 spokes"}
-    assert client.post(f"/alerts/{aid}/freeze-request", json=body).status_code == 401
+    assert anon.post(f"/alerts/{aid}/freeze-request", json=body).status_code == 401
     req = client.post(f"/alerts/{aid}/freeze-request", json=body, headers=maker).json()
     assert req["status"] == "PENDING" and req["target_accounts"] == preview["targets"]
     assert client.post(f"/alerts/{aid}/freeze-request", json=body, headers=maker).status_code == 409
@@ -164,7 +188,7 @@ def test_engine_never_auto_freezes(client):
             assert client.get(f"/accounts/{acc}").json()["account"]["status"] != "frozen"
 
 
-def test_shadow_mode_alerts_without_touching_accounts(client):
+def test_shadow_mode_alerts_without_touching_accounts(client, anon):
     assert client.get("/system/mode").json()["mode"] == "SHADOW"
     r = client.post("/simulate/hub_spoke").json()
     alerts = _ring_alerts(client, r)
@@ -181,30 +205,30 @@ def test_shadow_mode_alerts_without_touching_accounts(client):
     detail = client.get(f"/alerts/{top['alert_id']}").json()
     assert detail["shadow_recommended_action"] == "WOULD_BLOCK_CASHOUT"
     assert detail["shadow_would_protect_inr"] == pytest.approx(c["amount"])
-    assert client.post("/system/mode", json={"mode": "ENFORCE"}).status_code == 401
+    assert anon.post("/system/mode", json={"mode": "ENFORCE"}).status_code == 401
     assert client.post("/system/mode", json={"mode": "ENFORCE"},
                        headers=staff_headers("investigator")).status_code == 403
 
 
-def test_grievance_unfreeze_and_clear(client, maker):
+def test_grievance_unfreeze_and_clear(client, anon, maker):
     _mode(client, "ENFORCE")
     a = _top_alert(client, client.post("/simulate/pass_through").json())
     acc = a["account_id"]
     client.post(f"/alerts/{a['alert_id']}/action", json={"action": "hold"})
-    look = client.post("/grievances/lookup", json={"reference": a["alert_id"]}).json()
+    look = anon.post("/grievances/lookup", json={"reference": a["alert_id"], **DEMO_OTP}).json()
     assert look["account_id"] == acc and look["restriction_status"] == "OUTBOUND_HOLD"
     assert "score" not in look["plain_reason"].lower() and "i4c" not in look["plain_reason"].lower()
-    g = client.post("/grievances", json={
-        "reference": acc, "customer_name": "Test Customer", "contact_info": "+91 9000000000",
+    g = anon.post("/grievances", json={
+        "reference": acc, **DEMO_OTP, "customer_name": "Test Customer", "contact_info": "+91 9000000000",
         "category": "FAMILY_OR_PERSONAL_TRANSFER", "explanation": "These were transfers to my family members.",
         "supporting_reference": "UTR 1234567890"}).json()
     assert g["grievance_id"].startswith("GRV-") and g["status"] == "SUBMITTED"
-    assert client.get("/grievances").status_code == 401
+    assert anon.get("/grievances").status_code == 401
     assert any(x["grievance_id"] == g["grievance_id"] for x in client.get("/grievances", headers=maker).json())
     r = client.post(f"/grievances/{g['grievance_id']}/resolve", headers=maker,
                     json={"action": "unfreeze_and_clear", "note": "Verified family transfers"}).json()
     assert r["status"] == "RESOLVED_UNFROZEN"
-    assert client.get(f"/grievances/{g['grievance_id']}").json()["status"] == "RESOLVED_UNFROZEN"
+    assert anon.get(f"/grievances/{g['grievance_id']}").json()["status"] == "RESOLVED_UNFROZEN"
     assert client.get(f"/accounts/{acc}").json()["account"]["status"] == "active"
     alert = client.get(f"/alerts/{a['alert_id']}").json()
     assert alert["status"] == "CLEARED"
@@ -425,11 +449,11 @@ def test_fund_trace_404(client):
 
 
 # --- auth gates ---
-def test_auth_gates(client):
-    assert client.get("/approvals").status_code == 401
-    assert client.get("/grievances").status_code == 401
-    assert client.get("/me").status_code == 401
-    assert client.post("/approvals/APR-X/decide", json={"decision": "approve", "authorizer_name": "Xy"}).status_code == 401
+def test_auth_gates(anon):
+    assert anon.get("/approvals").status_code == 401
+    assert anon.get("/grievances").status_code == 401
+    assert anon.get("/me").status_code == 401
+    assert anon.post("/approvals/APR-X/decide", json={"decision": "approve", "authorizer_name": "Xy"}).status_code == 401
 
 
 def test_me_and_users_roles(client):
@@ -462,7 +486,7 @@ def test_freeze_request_justification_required(client):
     assert r.status_code == 422
 
 
-def test_unauthenticated_clear_cannot_unfreeze_approved_freeze(client):
+def test_unauthenticated_clear_cannot_unfreeze_approved_freeze(client, anon):
     """SECURITY: an approved (maker-checker) freeze must not be undone by the open, unauthenticated triage endpoint."""
     a = _top(client, "pass_through")
     aid, acc = a["alert_id"], a["account_id"]
@@ -471,30 +495,30 @@ def test_unauthenticated_clear_cannot_unfreeze_approved_freeze(client):
     d = client.post(f"/approvals/{req['approval_id']}/decide", headers=staff_headers("checker"),
                     json={"decision": "approve", "authorizer_name": "R. Iyer"}).json()
     assert d["frozen_accounts"] == [acc]
-    r = client.post(f"/alerts/{aid}/action", json={"action": "clear"})  # no auth header
+    assert anon.post(f"/alerts/{aid}/action", json={"action": "clear"}).status_code == 401
+    r = client.post(f"/alerts/{aid}/action", json={"action": "clear"})  # signed-in investigator
     status = client.get(f"/accounts/{acc}").json()["account"]["status"]
     assert r.status_code in (401, 403, 409) or status == "frozen", \
         f"anonymous 'clear' returned {r.status_code} and account is now '{status}' (freeze bypassed)"
 
 
 # --- grievances ---
-def test_grievance_lookup_and_validation(client):
-    look = client.post("/grievances/lookup", json={"reference": "ACC-2001"})
+def test_grievance_lookup_and_validation(anon):
+    look = anon.post("/grievances/lookup", json={"reference": "ACC-2001", **DEMO_OTP})
     assert look.status_code == 200
     j = look.json()
     assert j["account_id"] == "ACC-2001" and "*" in j["holder_name_masked"]
-    assert client.post("/grievances/lookup", json={"reference": "ACC-NOPE9"}).status_code == 404
-    assert client.post("/grievances/lookup", json={"reference": "ab"}).status_code == 422
-    assert client.get("/grievances/GRV-NOPE").status_code == 404
-    bad = client.post("/grievances", json={"reference": "ACC-2001", "customer_name": "T", "contact_info": "x",
-                                           "category": "OTHER", "explanation": "short"})
+    assert anon.post("/grievances/lookup", json={"reference": "ab", **DEMO_OTP}).status_code == 422
+    assert anon.get("/grievances/GRV-NOPE").status_code == 404
+    bad = anon.post("/grievances", json={"reference": "ACC-2001", **DEMO_OTP, "customer_name": "T",
+                                         "contact_info": "x", "category": "OTHER", "explanation": "short"})
     assert bad.status_code == 422
 
 
 def test_investigator_cannot_unfreeze_via_grievance(client):
     a = _top(client, "pass_through")
     _approve_freeze(client, a["alert_id"], "FREEZE_ACCOUNT")
-    g = client.post("/grievances", json={"reference": a["account_id"], "customer_name": "Test Customer",
+    g = client.post("/grievances", json={"reference": a["account_id"], **DEMO_OTP, "customer_name": "Test Customer",
                                          "contact_info": "+91 9000000001", "category": "OTHER",
                                          "explanation": "Genuine transfers, please review."}).json()
     body = {"action": "unfreeze_and_clear", "note": "x"}
@@ -503,3 +527,68 @@ def test_investigator_cannot_unfreeze_via_grievance(client):
     assert client.get(f"/accounts/{a['account_id']}").json()["account"]["status"] == "frozen"
     r = client.post(f"/grievances/{g['grievance_id']}/resolve", json=body, headers=staff_headers("checker"))
     assert r.status_code == 200 and client.get(f"/accounts/{a['account_id']}").json()["account"]["status"] == "active"
+
+
+
+# ---------- hardening: staff-only API, onboarding, anti-enumeration ----------
+PROTECTED = [
+    ("GET", "/alerts"), ("GET", "/alerts/ALT-X"), ("GET", "/alerts/ALT-X/fund-trace"), ("GET", "/alerts/ALT-X/evidence"),
+    ("GET", "/alerts/ALT-X/freeze-preview"), ("POST", "/alerts/ALT-X/action"), ("GET", "/accounts/ACC-1001/features"),
+    ("GET", "/accounts/ACC-1001/graph"), ("POST", "/accounts/ACC-1001/attempt-cashout"), ("GET", "/accounts/ACC-1001"),
+    ("GET", "/transactions/recent"), ("GET", "/metrics"), ("GET", "/system/mode"), ("POST", "/stream/start"),
+    ("POST", "/stream/stop"), ("GET", "/stream/status"), ("GET", "/dashboard/heartbeat"), ("GET", "/stats/basic"),
+    ("POST", "/simulate/pass_through"), ("POST", "/demo/reset"), ("POST", "/reset"),
+]
+
+
+def test_staff_endpoints_reject_anonymous(anon):
+    for method, path in PROTECTED:
+        assert anon.request(method, path, json={}).status_code == 401, (method, path)
+    for path in ("/health", "/clerk/config"):
+        assert anon.get(path).status_code == 200, path
+
+
+def test_unlisted_signup_is_pending_until_invited(client, anon, checker):
+    email = "outsider+clerk_test@example.com"
+    db = mongo()
+    db["staff_invites"].delete_many({"email": email})
+    headers, uid = raw_token(email)
+    db["users"].delete_many({"user_id": uid})
+    me = anon.get("/me", headers=headers).json()
+    assert me["role"] == "PENDING_ACCESS" and me["is_pending"] is True
+    for method, path in [("GET", "/alerts"), ("GET", "/transactions/recent"), ("POST", "/stream/start"),
+                         ("GET", "/approvals"), ("GET", "/grievances"), ("GET", "/metrics")]:
+        assert anon.request(method, path, headers=headers).status_code == 403, path
+    assert anon.post("/me/access-request", json={"note": "New analyst"}, headers=headers).json()["status"] == "requested"
+    assert anon.post("/staff/invites", json={"email": email, "role": "investigator"}, headers=headers).status_code == 403
+    # a checker can only invite investigators
+    assert client.post("/staff/invites", json={"email": email, "role": "checker"}, headers=checker).status_code == 403
+    assert client.post("/staff/invites", json={"email": email, "role": "investigator"}, headers=checker).status_code == 200
+    assert anon.get("/me", headers=headers).json()["role"] == "investigator"
+    assert anon.get("/alerts", headers=headers).status_code == 200
+    db["staff_invites"].delete_many({"email": email})
+    db["users"].delete_many({"user_id": uid})
+
+
+def test_lookup_requires_second_factor_without_enumeration(anon):
+    acct = mongo()["accounts"].find_one({"account_id": "ACC-2001"}, {"registered_mobile": 1})
+    last4 = "".join(c for c in acct["registered_mobile"] if c.isdigit())[-4:]
+    wrong = f"{(int(last4) + 1) % 10000:04d}"
+    no_factor = anon.post("/grievances/lookup", json={"reference": "ACC-2001"})
+    bad = anon.post("/grievances/lookup", json={"reference": "ACC-2001", "registered_contact_last4": wrong})
+    bad_otp = anon.post("/grievances/lookup", json={"reference": "ACC-2001", "otp_demo_code": "000000"})
+    unknown = anon.post("/grievances/lookup", json={"reference": "ACC-9999", "registered_contact_last4": wrong})
+    assert no_factor.status_code == bad.status_code == bad_otp.status_code == unknown.status_code == 403
+    assert bad.json() == unknown.json()  # unknown and existing-but-wrong are indistinguishable
+    ok = anon.post("/grievances/lookup", json={"reference": "ACC-2001", "registered_contact_last4": last4})
+    assert ok.status_code == 200 and ok.json()["account_id"] == "ACC-2001"
+    sub = anon.post("/grievances", json={"reference": "ACC-2001", "registered_contact_last4": wrong,
+                                         "customer_name": "Eve", "contact_info": "eve@example.com",
+                                         "category": "OTHER", "explanation": "Trying to open a ticket."})
+    assert sub.status_code == 403
+
+
+def test_lookup_rate_limited_per_ip(anon):
+    codes = [anon.post("/grievances/lookup", json={"reference": f"ACC-{1100 + i}", "registered_contact_last4": "0000"}
+                       ).status_code for i in range(12)]
+    assert codes[:10] == [403] * 10 and codes[10:] == [429, 429]

@@ -1,12 +1,14 @@
 """Engine metrics + MuleDetect vs static-rule comparison."""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from db import ALERTS, APPROVALS, GRIEVANCES, db
 from engine.pipeline import engine
 from models import Metrics
 
-router = APIRouter()
+from staff import require_staff  # noqa: E402
+
+router = APIRouter(dependencies=[Depends(require_staff)])  # staff only
 
 OPEN_STATUSES = ["OPEN", "MONITORING", "HELD", "ESCALATED"]
 

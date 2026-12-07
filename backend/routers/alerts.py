@@ -3,16 +3,17 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from db import ACCOUNTS, ACTIONS, ALERTS, TRANSACTIONS, db
 from engine.explain import explain
 from engine.features import extract
 from engine.pipeline import engine
+from engine.recovery import trace
 from engine.scorer import score
 from models import (
     AccountPublic, Action, ActionRequest, ActionResult, AlertStatus, AlertView, CashoutResult, EvidencePacket,
-    FeatureReport, FreezePreview, Subgraph, Tier,
+    FeatureReport, FreezePreview, FundTrace, Subgraph, Tier,
 )
 from simulator.generator import attempt_cashout
 
@@ -24,7 +25,8 @@ async def _views(docs: list[dict], recent: Optional[int]) -> list[AlertView]:
     accts = {
         a["account_id"]: a
         async for a in db[ACCOUNTS].find(
-            {"account_id": {"$in": ids}}, {"_id": 0, "account_id": 1, "holder_name": 1, "upi_id": 1, "account_type": 1}
+            {"account_id": {"$in": ids}}, {"_id": 0, "account_id": 1, "holder_name": 1, "upi_id": 1, "account_type": 1,
+                                            "is_blacklisted": 1, "blacklist_source": 1}
         )
     }
     owner = {d["alert_id"]: d["account_id"] for d in docs}
@@ -36,10 +38,18 @@ async def _views(docs: list[dict], recent: Optional[int]) -> list[AlertView]:
         if recent is None or len(lst) < recent:
             lst.append(Action(**a))
     out = []
+    G = engine.graph.G
     for d in docs:
         a = accts.get(d["account_id"], {})
+        t = trace(engine.graph, d["account_id"])
+        acc = d["account_id"]
         out.append(AlertView(**d, holder_name=a.get("holder_name"), upi_id=a.get("upi_id"),
-                             account_type=a.get("account_type"), actions=acts.get(d["alert_id"], [])))
+                             account_type=a.get("account_type"), is_blacklisted=bool(a.get("is_blacklisted")),
+                             blacklist_source=a.get("blacklist_source"),
+                             is_receive_only=acc in G and G.out_degree(acc) == 0 and G.in_degree(acc) > 0,
+                             recoverable_amount_inr=t["recoverable_amount_inr"],
+                             recovery_rate_pct=t["recovery_rate_pct"], recovery_priority=t["recovery_priority"],
+                             actions=acts.get(d["alert_id"], [])))
     return out
 
 
@@ -79,8 +89,17 @@ async def freeze_preview(alert_id: str):
     doc = await db[ALERTS].find_one({"alert_id": alert_id}, {"account_id": 1})
     if not doc:
         raise HTTPException(status_code=404, detail="alert not found")
-    return FreezePreview(alert_id=alert_id, account_id=doc["account_id"],
-                         targets=await engine.freeze_targets(doc["account_id"]))
+    targets = await engine.freeze_targets(doc["account_id"])
+    return FreezePreview(alert_id=alert_id, account_id=doc["account_id"], targets=targets,
+                         target_profiles=[engine.profile(t) for t in targets])
+
+
+@router.get("/alerts/{alert_id}/fund-trace", response_model=FundTrace)
+async def fund_trace(alert_id: str):
+    doc = await db[ALERTS].find_one({"alert_id": alert_id}, {"account_id": 1})
+    if not doc:
+        raise HTTPException(status_code=404, detail="alert not found")
+    return FundTrace(alert_id=alert_id, account_id=doc["account_id"], **trace(engine.graph, doc["account_id"]))
 
 
 @router.get("/alerts/{alert_id}/evidence", response_model=EvidencePacket)
@@ -107,9 +126,11 @@ async def account_cashout(account_id: str):
     if account_id not in engine.graph.accounts:
         raise HTTPException(status_code=404, detail="account not found")
     t = await attempt_cashout(account_id)
-    saved = await db[TRANSACTIONS].find_one({"txn_id": t["txn_id"]}, {"blocked": 1})
+    saved = await db[TRANSACTIONS].find_one({"txn_id": t["txn_id"]}, {"blocked": 1, "shadow_would_block": 1}) or {}
     return CashoutResult(txn_id=t["txn_id"], from_account=account_id, to_account=t["to_account"], amount=t["amount"],
-                         blocked=bool(saved and saved.get("blocked")), money_protected=engine.money_protected)
+                         blocked=bool(saved.get("blocked")), money_protected=engine.money_protected, mode=engine.mode,
+                         shadow_would_block=bool(saved.get("shadow_would_block")),
+                         shadow_would_protect_inr=engine.shadow_protected)
 
 
 @router.get("/accounts/{account_id}/graph", response_model=Subgraph)
@@ -125,6 +146,6 @@ async def account_features(account_id: str):
         raise HTTPException(status_code=404, detail="account not found")
     f = extract(engine.graph, account_id)
     s = score(f)
-    e = explain(f, s)
+    e = explain(f, s)  # noqa: F841
     return FeatureReport(account_id=account_id, features=f, score=s["score"], tier=s["tier"],
                          patterns=s["patterns"], signals=s["signals"], reasons=e["reasons"], summary=e["summary"])

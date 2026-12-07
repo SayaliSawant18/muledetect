@@ -6,7 +6,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-AccountType = Literal["savings", "current", "merchant"]
+AccountType = Literal["savings", "current", "merchant", "trader"]
 KycLevel = Literal["full", "minimal"]
 AccountStatus = Literal["active", "held", "frozen"]
 Tier = Literal["NORMAL", "MONITOR", "HOLD", "ESCALATE"]
@@ -14,6 +14,13 @@ Channel = Literal["UPI", "IMPS", "NEFT"]
 TxnSource = Literal["benign", "sim_pass_through", "sim_circular", "sim_hub_spoke", "sim_cashout"]
 AlertStatus = Literal["OPEN", "MONITORING", "HELD", "ESCALATED", "FROZEN", "CLEARED"]
 Pattern = Literal["pass_through", "circular", "hub_spoke"]
+EngineMode = Literal["SHADOW", "ENFORCE"]
+RecoveryPriority = Literal["CRITICAL_GOLDEN_HOUR", "HIGH", "MEDIUM", "LOW"]
+ApprovalType = Literal["FREEZE_RING", "FREEZE_ACCOUNT", "EXTEND_HOLD"]
+ApprovalStatus = Literal["PENDING", "APPROVED", "REJECTED"]
+GrievanceCategory = Literal[
+    "LEGITIMATE_MERCHANT_SETTLEMENT", "TRADER_VOLUME", "FAMILY_OR_PERSONAL_TRANSFER", "SALARY_OR_LOAN", "OTHER"]
+GrievanceStatus = Literal["SUBMITTED", "UNDER_REVIEW", "RESOLVED_UNFROZEN", "ADDITIONAL_INFO_REQUIRED", "REJECTED"]
 
 
 class HealthResponse(BaseModel):
@@ -37,6 +44,10 @@ class AccountPublic(BaseModel):
     status: AccountStatus = "active"
     risk_score: int = 0
     tier: Tier = "NORMAL"
+    is_blacklisted: bool = False
+    blacklist_source: Optional[str] = None
+    blacklist_reason: Optional[str] = None
+    is_receive_only_profile: bool = False  # collection / escrow / charity accounts that never send
 
 
 class Account(AccountPublic):
@@ -58,6 +69,7 @@ class Transaction(BaseModel):
     source: TxnSource = "benign"
     ring_id: Optional[str] = None
     blocked: bool = False
+    shadow_would_block: bool = False  # SHADOW mode: MuleDetect would have blocked this debit
     seed: bool = False  # historical backfill; not counted as a live event
 
 
@@ -96,6 +108,10 @@ class Alert(BaseModel):
     subgraph: Subgraph = Field(default_factory=Subgraph)
     status: AlertStatus = "OPEN"
     hold_until: Optional[datetime] = None
+    mode_at_detection: EngineMode = "SHADOW"
+    shadow_recommended_action: Optional[str] = None
+    shadow_hold_until: Optional[datetime] = None
+    shadow_would_protect_inr: float = 0.0
     created_at: datetime
     updated_at: datetime
 
@@ -144,6 +160,12 @@ class AlertView(Alert):
     holder_name: Optional[str] = None
     upi_id: Optional[str] = None
     account_type: Optional[AccountType] = None
+    is_blacklisted: bool = False
+    blacklist_source: Optional[str] = None
+    is_receive_only: bool = False
+    recoverable_amount_inr: float = 0.0
+    recovery_rate_pct: float = 0.0
+    recovery_priority: RecoveryPriority = "LOW"
     actions: list[Action] = Field(default_factory=list)
 
 
@@ -175,7 +197,7 @@ class LatencyPoint(BaseModel):
 
 
 class ActionRequest(BaseModel):
-    action: Literal["monitor", "hold", "escalate", "freeze_ring", "clear"]
+    action: Literal["monitor", "hold", "escalate", "clear"]
     note: Optional[str] = None
 
 
@@ -188,6 +210,7 @@ class FreezePreview(BaseModel):
     alert_id: str
     account_id: str
     targets: list[str]  # exact accounts Freeze Ring would freeze (focus first)
+    target_profiles: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class CashoutResult(BaseModel):
@@ -197,6 +220,9 @@ class CashoutResult(BaseModel):
     amount: float
     blocked: bool
     money_protected: float
+    mode: EngineMode = "SHADOW"
+    shadow_would_block: bool = False
+    shadow_would_protect_inr: float = 0.0
 
 
 class EvidencePacket(BaseModel):
@@ -226,6 +252,13 @@ class Metrics(BaseModel):
     rings_simulated: int
     money_protected: float
     comparison: Comparison
+    mode: EngineMode = "SHADOW"
+    shadow_alerts: int = 0
+    shadow_would_protect_inr: float = 0.0
+    false_positives_prevented: int = 0
+    integration_mode: str = "Shadow Tap (read-only mirror of CBS / UPI switch)"
+    pending_approvals: int = 0
+    open_grievances: int = 0
 
 
 class AccountDetail(BaseModel):
@@ -240,3 +273,166 @@ class BasicStats(BaseModel):
     simulated_transactions: int
     simulated_rings: int
     rings_by_pattern: dict[str, int]
+
+
+class ModeRequest(BaseModel):
+    mode: EngineMode
+
+
+class ModeStatus(BaseModel):
+    mode: EngineMode
+    description: str
+    changed_at: Optional[datetime] = None
+    changed_by: Optional[str] = None
+
+
+class BlacklistRequest(BaseModel):
+    is_blacklisted: bool
+    blacklist_source: Optional[str] = None
+    blacklist_reason: Optional[str] = None
+
+
+# ---------- fund tracing ----------
+class RecoveryTarget(BaseModel):
+    account_id: str
+    holder_name: str
+    hop: int
+    account_type: Optional[str] = None
+    status: str
+    is_receive_only: bool = False
+    is_blacklisted: bool = False
+    held_inr: float
+    classification: Literal["recoverable", "at_risk", "exited"]
+    first_arrival_at: Optional[datetime] = None
+    minutes_elapsed: float = 0.0
+    golden_hour: bool = False
+
+
+class HopSummary(BaseModel):
+    hop: int
+    accounts: int
+    amount_inr: float
+
+
+class FundTrace(BaseModel):
+    alert_id: str
+    account_id: str
+    total_traced_inflow_inr: float
+    recoverable_in_network_inr: float
+    at_risk_layering_inr: float
+    exited_unrecoverable_inr: float
+    recoverable_amount_inr: float
+    recovery_rate_pct: float
+    recovery_priority: RecoveryPriority
+    minutes_since_first_inflow: float
+    golden_hour_active: bool
+    active_trails: int
+    hops: list[HopSummary] = Field(default_factory=list)
+    recovery_targets: list[RecoveryTarget] = Field(default_factory=list)
+
+
+# ---------- maker-checker ----------
+class FreezeRequestBody(BaseModel):
+    action_type: ApprovalType = "FREEZE_RING"
+    justification_note: str = Field(min_length=10, max_length=2000)
+    requested_by: Optional[str] = None
+
+
+class ApprovalRequest(BaseModel):
+    approval_id: str = Field(default_factory=lambda: "APR-" + uuid.uuid4().hex[:8].upper())
+    alert_id: str
+    account_id: str
+    action_type: ApprovalType
+    target_accounts: list[str]
+    target_profiles: list[dict[str, Any]] = Field(default_factory=list)
+    requested_by: str
+    requested_by_user_id: str
+    requested_at: datetime
+    justification_note: str
+    evidence_summary: str
+    recovery_snapshot: dict[str, Any] = Field(default_factory=dict)
+    status: ApprovalStatus = "PENDING"
+    reviewed_by: Optional[str] = None
+    reviewed_by_role: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
+    decision_note: Optional[str] = None
+
+
+class DecisionBody(BaseModel):
+    decision: Literal["approve", "reject"]
+    authorizer_name: str = Field(min_length=2, max_length=120)
+    authorizer_role: str = Field(default="Bank-Authorized Supervisor", max_length=120)
+    note: str = Field(default="", max_length=2000)
+
+
+class DecisionResult(BaseModel):
+    approval: ApprovalRequest
+    frozen_accounts: list[str] = Field(default_factory=list)
+
+
+# ---------- grievances ----------
+class Grievance(BaseModel):
+    grievance_id: str = Field(default_factory=lambda: "GRV-" + uuid.uuid4().hex[:8].upper())
+    account_id: str
+    alert_id: Optional[str] = None
+    customer_name: str
+    contact_info: str
+    category: GrievanceCategory
+    explanation: str
+    supporting_reference: Optional[str] = None
+    status: GrievanceStatus = "SUBMITTED"
+    sla_deadline: datetime
+    created_at: datetime
+    updated_at: datetime
+    resolution_note: Optional[str] = None
+    reviewed_by: Optional[str] = None
+    seed: bool = False
+
+
+class GrievanceCreate(BaseModel):
+    reference: str = Field(min_length=3, max_length=40)  # account_id or alert_id
+    customer_name: str = Field(min_length=2, max_length=120)
+    contact_info: str = Field(min_length=5, max_length=120)
+    category: GrievanceCategory
+    explanation: str = Field(min_length=10, max_length=2000)
+    supporting_reference: Optional[str] = Field(default=None, max_length=120)
+
+
+class GrievancePublic(BaseModel):
+    grievance_id: str
+    account_id: str
+    status: GrievanceStatus
+    category: GrievanceCategory
+    sla_deadline: datetime
+    created_at: datetime
+    updated_at: datetime
+    resolution_note: Optional[str] = None
+
+
+class GrievanceStaffView(Grievance):
+    account_type: Optional[str] = None
+    holder_name: Optional[str] = None
+    account_status: Optional[str] = None
+    is_receive_only: bool = False
+    alert_status: Optional[str] = None
+    alert_score: Optional[int] = None
+
+
+class LookupRequest(BaseModel):
+    reference: str = Field(min_length=3, max_length=40)
+
+
+class LookupResult(BaseModel):
+    account_id: str
+    holder_name_masked: str
+    restriction_status: Literal["NO_RESTRICTION", "UNDER_REVIEW", "OUTBOUND_HOLD", "FROZEN", "CLEARED"]
+    plain_reason: str
+    inbound_credits_open: bool
+    review_sla_hours: int
+    grievances: list[GrievancePublic] = Field(default_factory=list)
+
+
+class ResolveBody(BaseModel):
+    action: Literal["start_review", "unfreeze_and_clear", "request_kyc", "uphold_restriction"]
+    note: str = Field(default="", max_length=2000)
+    reviewer_name: Optional[str] = None

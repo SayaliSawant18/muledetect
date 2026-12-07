@@ -1,4 +1,14 @@
-import type { AlertStatus, Pattern, Tier, TxnSource } from "@/lib/types";
+import type {
+  AlertStatus,
+  ApprovalType,
+  GrievanceCategory,
+  GrievanceStatus,
+  LookupResult,
+  Pattern,
+  RecoveryPriority,
+  Tier,
+  TxnSource,
+} from "@/lib/types";
 import type { BadgeTone } from "@/components/ds/primitives";
 
 const inrFormatter = new Intl.NumberFormat("en-IN", {
@@ -88,3 +98,40 @@ export function sentenceCase(s: string): string {
   if (!s) return "";
   return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase().replaceAll("_", " ");
 }
+
+export const GRIEVANCE_CATEGORY: Record<GrievanceCategory, string> = {
+  LEGITIMATE_MERCHANT_SETTLEMENT: "Legitimate merchant / shop payments",
+  TRADER_VOLUME: "Trading or wholesale settlement volume",
+  FAMILY_OR_PERSONAL_TRANSFER: "Family or personal transfers",
+  SALARY_OR_LOAN: "Salary, pension or loan credit",
+  OTHER: "Something else",
+};
+
+export const GRIEVANCE_STATUS: Record<GrievanceStatus, { label: string; tone: BadgeTone }> = {
+  SUBMITTED: { label: "Submitted", tone: "accent" },
+  UNDER_REVIEW: { label: "Under review", tone: "hold" },
+  RESOLVED_UNFROZEN: { label: "Resolved, access restored", tone: "safe" },
+  ADDITIONAL_INFO_REQUIRED: { label: "More information needed", tone: "hold" },
+  REJECTED: { label: "Restriction upheld", tone: "high" },
+};
+
+export const RESTRICTION_META: Record<LookupResult["restriction_status"], { label: string; tone: BadgeTone }> = {
+  NO_RESTRICTION: { label: "No restriction", tone: "safe" },
+  UNDER_REVIEW: { label: "Under safety review", tone: "accent" },
+  OUTBOUND_HOLD: { label: "Outgoing payments paused", tone: "hold" },
+  FROZEN: { label: "Account frozen", tone: "frozen" },
+  CLEARED: { label: "Review completed", tone: "safe" },
+};
+
+export const PRIORITY_META: Record<RecoveryPriority, { label: string; tone: BadgeTone; rank: number }> = {
+  CRITICAL_GOLDEN_HOUR: { label: "Golden Hour", tone: "high", rank: 4 },
+  HIGH: { label: "High", tone: "hold", rank: 3 },
+  MEDIUM: { label: "Medium", tone: "accent", rank: 2 },
+  LOW: { label: "Low", tone: "neutral", rank: 1 },
+};
+
+export const APPROVAL_LABEL: Record<ApprovalType, string> = {
+  FREEZE_RING: "Freeze ring",
+  FREEZE_ACCOUNT: "Freeze account",
+  EXTEND_HOLD: "Extend hold 24h",
+};

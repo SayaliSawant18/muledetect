@@ -56,24 +56,35 @@ def _sentence(key: str, f: dict[str, Any]) -> str:
         return f"Newly opened account ({f['account_age_days']} days old, {f['kyc_level']} KYC)."
     if key == "micro_splitting":
         return f"Split outgoing funds into {f['micro_split_count_15m']} transfers under ₹10,000 each (micro-splitting)."
+    if key == "watchlist_blacklist_hit":
+        src = f.get("blacklist_source") or "a watchlist"
+        why = f": {f['blacklist_reason']}" if f.get("blacklist_reason") else ""
+        return f"Account matches {src}{why}."
+    if key == "tainted_sink":
+        return (f"Receive-only account collected {inr(f['tainted_inflow_15m'])} from "
+                f"{f['tainted_inbound_count_15m']} flagged upstream {_pl(f['tainted_inbound_count_15m'], 'transfer', 'transfers')}"
+                " (Potential Recovery Sink).")
     return key
 
 
 SEVERITY = {"ESCALATE": "CRITICAL", "HOLD": "HIGH RISK", "MONITOR": "ELEVATED", "NORMAL": "LOW"}
 ROLE = {
+    "Watchlist Hit": "Matches an external or internal watchlist",
     "Hub-and-Spoke": "Likely mule hub in a Hub-and-Spoke ring",
     "Circular Flow": "Part of a Circular Flow loop returning funds to origin",
     "Rapid Pass-Through": "Likely pass-through mule forwarding funds within minutes",
+    "Recovery Sink": "Potential Recovery Sink — Receive-Only",
     "Anomalous Velocity": "Anomalous transaction velocity",
 }
-PRIORITY = ["Hub-and-Spoke", "Circular Flow", "Rapid Pass-Through", "Anomalous Velocity"]
+PRIORITY = ["Hub-and-Spoke", "Circular Flow", "Rapid Pass-Through", "Recovery Sink", "Watchlist Hit",
+            "Anomalous Velocity"]
 
 
 def explain(f: dict[str, Any], scored: dict[str, Any]) -> dict[str, Any]:
     reasons = [
         {"text": _sentence(s["key"], f), "points": s["points"], "signal": s["key"]}
         for s in sorted(scored["signals"], key=lambda s: -s["points"])
-    ]
+    ] + [{"text": n["text"], "points": 0, "signal": n["key"]} for n in scored.get("notes", [])]
     pats = sorted(scored["patterns"], key=PRIORITY.index)
     sev = f"{SEVERITY[scored['tier']]} ({scored['score']}/100)"
     if not pats:

@@ -32,6 +32,12 @@ def extract(g: TxnGraph, account_id: str) -> dict[str, Any]:
     last_active = aware(meta["last_active_at"]) if meta.get("last_active_at") else ref
     created = aware(meta["created_at"]) if meta.get("created_at") else ref
 
+    total_in = g.G.in_degree(account_id) if account_id in g.G else 0
+    total_out = g.G.out_degree(account_id) if account_id in g.G else 0
+    role = meta.get("account_type", "savings")
+    tainted = [e for e in inbound if e.get("source", "benign") != "benign"
+               or g.accounts.get(e["counterparty"], {}).get("tier", "NORMAL") != "NORMAL"]
+
     return {
         "inflow_15m": inflow,
         "outflow_15m": outflow,
@@ -58,4 +64,15 @@ def extract(g: TxnGraph, account_id: str) -> dict[str, Any]:
         "fan_in_span_minutes": _minutes(in_ts[0], in_ts[-1]) if len(in_ts) > 1 else 0.0,
         "inbound_count_15m": len(inbound),
         "outbound_count_15m": len(outbound),
+        # account profiling + watchlist
+        "account_role": role,
+        "is_merchant_or_trader": role in ("merchant", "trader"),
+        "total_inbound_count": total_in,
+        "total_outbound_count": total_out,
+        "is_receive_only": total_out == 0 and len(outbound) == 0 and total_in > 0,
+        "tainted_inflow_15m": round(sum(e["amount"] for e in tainted), 2),
+        "tainted_inbound_count_15m": len(tainted),
+        "is_blacklisted": bool(meta.get("is_blacklisted")),
+        "blacklist_source": meta.get("blacklist_source"),
+        "blacklist_reason": meta.get("blacklist_reason"),
     }

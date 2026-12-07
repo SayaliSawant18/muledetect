@@ -163,6 +163,9 @@ class TxnGraph:
             "status": a.get("status", "active"),
             "is_focus": focus,
             "device_id": a.get("device_id"),
+            "is_blacklisted": bool(a.get("is_blacklisted")),
+            "blacklist_source": a.get("blacklist_source"),
+            "is_receive_only": self.G.out_degree(aid) == 0 and self.G.in_degree(aid) > 0 if aid in self.G else False,
         }
 
     def build_subgraph(

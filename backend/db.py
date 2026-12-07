@@ -12,6 +12,10 @@ TRANSACTIONS = "transactions"
 ACCOUNTS = "accounts"
 ALERTS = "alerts"
 ACTIONS = "actions"
+SETTINGS = "settings"
+APPROVALS = "approvals"
+GRIEVANCES = "grievances"
+USERS = "users"
 
 INDEXES.update(
     {
@@ -31,5 +35,16 @@ INDEXES.update(
             IndexModel([("alert_id", ASCENDING)], name="alert_id", unique=True),
         ],
         ACTIONS: [IndexModel([("alert_id", ASCENDING), ("at", DESCENDING)], name="alert_at")],
+        APPROVALS: [
+            IndexModel([("approval_id", ASCENDING)], name="approval_id", unique=True),
+            IndexModel([("status", ASCENDING), ("requested_at", DESCENDING)], name="status_at"),
+            IndexModel([("alert_id", ASCENDING)], name="alert_id"),
+        ],
+        GRIEVANCES: [
+            IndexModel([("grievance_id", ASCENDING)], name="grievance_id", unique=True),
+            IndexModel([("account_id", ASCENDING)], name="account_id"),
+            IndexModel([("status", ASCENDING), ("created_at", DESCENDING)], name="status_at"),
+        ],
+        USERS: [IndexModel([("user_id", ASCENDING)], name="user_id", unique=True)],
     }
 )

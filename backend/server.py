@@ -17,7 +17,9 @@ load_dotenv(ROOT_DIR / ".env")
 from db import client, ensure_indexes  # noqa: E402
 from models import HealthResponse  # noqa: E402
 from engine.pipeline import engine  # noqa: E402
-from routers import alerts, data, metrics, simulate, stream as stream_router  # noqa: E402
+from routers import alerts, approvals, data, grievances, metrics, simulate, system, stream as stream_router  # noqa: E402
+from clerk_auth import clerk_router  # noqa: E402
+import staff  # noqa: E402
 from simulator.generator import load_cache  # noqa: E402
 from simulator.seed import seed_if_empty  # noqa: E402
 from simulator.stream import stream  # noqa: E402
@@ -29,6 +31,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.index_task = asyncio.create_task(ensure_indexes())
+    await staff.move_retired_roles()
     if await seed_if_empty():
         logger.info("Seeded MuleDetect accounts + benign backfill")
     await load_cache()
@@ -61,8 +64,13 @@ api_router.include_router(simulate.router)
 api_router.include_router(data.router)
 api_router.include_router(alerts.router)
 api_router.include_router(metrics.router)
+api_router.include_router(system.router)
+api_router.include_router(approvals.router)
+api_router.include_router(grievances.router)
+api_router.include_router(staff.router)
 
 app.include_router(api_router)
+app.include_router(clerk_router)  # /api/clerk/config and /api/__clerk/*
 
 app.add_middleware(
     CORSMiddleware,

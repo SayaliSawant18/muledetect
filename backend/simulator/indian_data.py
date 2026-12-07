@@ -47,3 +47,22 @@ EMPLOYERS = [
 BUSINESS_SUFFIXES = ["Enterprises", "Traders", "Associates", "Industries", "Distributors"]
 
 UPI_HANDLES = ["@okaxis", "@ybl", "@paytm", "@oksbi", "@okhdfcbank", "@ibl"]
+
+# High-volume two-way settlement accounts (legitimate)
+TRADERS = [
+    "Navkar Commodity Traders", "Shree Ganesh Grain Wholesale", "Kotak Securities Client Settlement - Mehta",
+    "Bharat Forex & Remit", "Agarwal Steel Traders", "Coimbatore Cotton Exchange", "Rajkot Bullion House",
+    "Sai Pulses Wholesale Mandi",
+]
+
+# Collection / escrow / charity / salary-recipient accounts: receive funds, never send
+RECEIVE_ONLY = [
+    ("Helping Hands Charitable Trust", "current"), ("Sunrise Heights Housing Escrow", "current"),
+    ("Vidya Mandir School Fee Collection", "current"), ("Lata Krishnan (Pension Credit)", "savings"),
+]
+
+BLACKLIST_HITS = [
+    ("I4C Suspect Registry", "Reported in 3 NCRP cyber-fraud complaints (Samanvaya suspect identifier match)"),
+    ("Bank Internal Blacklist", "Prior mule account closure linked to same KYC document and device"),
+    ("RBI Caution List", "Beneficiary linked to unauthorised forex trading platform on RBI Alert List"),
+]

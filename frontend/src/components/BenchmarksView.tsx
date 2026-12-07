@@ -10,7 +10,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { CheckCircle2, ShieldCheck } from "lucide-react";
+import { CheckCircle2, Eye, ShieldCheck } from "lucide-react";
 import type { Metrics } from "@/lib/types";
 import { inr } from "@/lib/format";
 import { Skeleton, Surface } from "@/components/ds/primitives";
@@ -106,6 +106,53 @@ function ComparisonRow({
   );
 }
 
+function ShadowRow({ label, ours, base, testId }: { label: string; ours: React.ReactNode; base: React.ReactNode; testId: string }) {
+  return (
+    <div className="grid grid-cols-[1.4fr_1fr_1fr] items-center gap-4 py-3 text-[13.5px]" data-testid={testId}>
+      <span className="text-ink">{label}</span>
+      <span className="font-mono font-semibold text-ink tabular-nums">{ours}</span>
+      <span className="font-mono text-ink-muted tabular-nums">{base}</span>
+    </div>
+  );
+}
+
+function ShadowComparison({ m }: { m: Metrics }) {
+  const st = m.comparison.static_rule;
+  return (
+    <Surface className="p-6" testId="shadow-evaluation-panel">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="flex items-center gap-2 text-[15px] font-semibold text-ink">
+            <Eye className="size-4 text-ink" aria-hidden="true" />
+            Shadow Evaluation &amp; Existing-System Comparison
+          </h2>
+          <p className="mt-0.5 text-[12.5px] text-ink-muted">
+            Value added by the MuleDetect network-graph layer over existing account-level / static systems, measured without touching customers
+          </p>
+        </div>
+        <span
+          className={`rounded-[6px] border px-2 py-0.5 text-[12px] font-medium ${m.mode === "SHADOW" ? "border-[#D1D5DB] bg-[#F3F4F6] text-[#1F2937]" : "border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]"}`}
+          data-testid="shadow-panel-mode"
+        >
+          {m.mode === "SHADOW" ? "Shadow Mode (Read-Only Tap)" : "Enforce Mode"}
+        </span>
+      </div>
+      <div className="mt-4 grid grid-cols-[1.4fr_1fr_1fr] gap-4 border-b border-line pb-2 text-[12px] font-medium text-ink-muted">
+        <span>Metric</span>
+        <span>MuleDetect Network Graph Layer</span>
+        <span>Existing Baseline (static ₹50k rule)</span>
+      </div>
+      <div className="divide-y divide-line">
+        <ShadowRow testId="shadow-row-alerts" label="Shadow alerts generated" ours={m.shadow_alerts} base={`${st.mule_accounts_flagged + st.false_positives} flagged`} />
+        <ShadowRow testId="shadow-row-protected" label="Shadow ₹ protected before cash-out" ours={<AnimatedRupees value={m.shadow_would_protect_inr} />} base="₹0 (no network context)" />
+        <ShadowRow testId="shadow-row-fp-prevented" label="False positives prevented via account profiling" ours={m.false_positives_prevented} base={`${st.false_positives} false positives`} />
+        <ShadowRow testId="shadow-row-rings" label="Mule rings detected" ours={m.comparison.muledetect.rings_detected} base={st.rings_detected} />
+        <ShadowRow testId="shadow-row-integration" label="Integration mode" ours={<span className="font-sans text-[13px] font-medium">{m.integration_mode}</span>} base={<span className="font-sans text-[13px]">Inline core-banking rules</span>} />
+      </div>
+    </Surface>
+  );
+}
+
 export default function BenchmarksView({ m }: { m?: Metrics }) {
   if (!m) {
     return (
@@ -140,6 +187,8 @@ export default function BenchmarksView({ m }: { m?: Metrics }) {
             Live comparison between MuleDetect graph detection and a traditional single-transaction ₹50,000 threshold rule.
           </p>
         </div>
+
+        <ShadowComparison m={m} />
 
         {/* 3 Clean Headline Metrics */}
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">

@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter
 
-from db import ALERTS, db
+from db import ALERTS, APPROVALS, GRIEVANCES, db
 from engine.pipeline import engine
 from models import Metrics
 
@@ -30,4 +30,14 @@ async def metrics():
         rings_simulated=len(engine.ring_accounts),
         money_protected=engine.money_protected,
         comparison=engine.comparison(),
+        mode=engine.mode,  # type: ignore[arg-type]
+        shadow_alerts=await db[ALERTS].count_documents({"shadow_recommended_action": {"$ne": None},
+                                                        "mode_at_detection": "SHADOW"}),
+        shadow_would_protect_inr=engine.shadow_protected,
+        false_positives_prevented=len(engine.fp_prevented),
+        integration_mode="Shadow Tap (read-only mirror of CBS / UPI switch)" if engine.mode == "SHADOW"
+        else "Async Webhook (inline review-hold callbacks to CBS)",
+        pending_approvals=await db[APPROVALS].count_documents({"status": "PENDING"}),
+        open_grievances=await db[GRIEVANCES].count_documents({"status": {"$in": ["SUBMITTED", "UNDER_REVIEW",
+                                                                                  "ADDITIONAL_INFO_REQUIRED"]}}),
     )

@@ -4,10 +4,11 @@ from typing import Literal
 
 from fastapi import APIRouter
 
-from db import ACCOUNTS, ACTIONS, ALERTS, TRANSACTIONS, db
+from db import ACCOUNTS, ACTIONS, ALERTS, APPROVALS, TRANSACTIONS, db
 from engine.pipeline import engine, flush_queue
 from models import ResetResult, SimulateResult
 from simulator.generator import simulate
+from simulator.seed import reset_sample_grievances
 from simulator.stream import stream
 
 router = APIRouter()
@@ -30,7 +31,10 @@ async def demo_reset():
         actions = await db[ACTIONS].delete_many({})
         # back to the seeded baseline: removes simulated rings, live stream traffic and blocked attempts
         txns = await db[TRANSACTIONS].delete_many({"seed": {"$ne": True}})
-        accts = await db[ACCOUNTS].update_many({}, {"$set": {"status": "active", "risk_score": 0, "tier": "NORMAL"}})
+        accts = await db[ACCOUNTS].update_many({}, {"$set": {"status": "active", "risk_score": 0, "tier": "NORMAL"},
+                                                     "$unset": {"safeguard_prevented": ""}})
+        await db[APPROVALS].delete_many({})
+        await reset_sample_grievances()
         return alerts, actions, txns, accts
 
     # then rebuild graph from remaining benign txns; clear latency/detection/static counters

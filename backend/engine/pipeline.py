@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import mean
 from typing import Any, Awaitable, Callable, Optional
 
-from db import ACCOUNTS, ACTIONS, ALERTS, TRANSACTIONS, db
+from db import ACCOUNTS, ACTIONS, ALERTS, SETTINGS, TRANSACTIONS, db
 from engine.explain import explain
 from engine.features import extract
 from engine.graph import TxnGraph, aware
@@ -26,6 +26,14 @@ logger = logging.getLogger(__name__)
 STATIC_THRESHOLD = 50_000
 HOLD_MINUTES = 15
 TIER_STATUS = {"MONITOR": "MONITORING", "HOLD": "HELD", "ESCALATE": "ESCALATED"}
+SHADOW_TIER_STATUS = {"MONITOR": "MONITORING", "HOLD": "OPEN", "ESCALATE": "ESCALATED"}
+SHADOW_ACTION = {"MONITOR": "WOULD_MONITOR", "HOLD": "WOULD_HOLD_15M", "ESCALATE": "WOULD_ESCALATE"}
+MODE_TEXT = {
+    "SHADOW": "Shadow Mode (Read-Only Tap): non-intrusive intelligence overlay alongside CBS / MuleHunter.ai — "
+              "zero live customer disruption. Alerts and would-have-blocked metrics only.",
+    "ENFORCE": "Enforce Mode: automated protection capped at temporary 15-minute outbound review holds. "
+               "Freezes always require Bank-Authorized Checker approval.",
+}
 MANUAL_FINAL = {"FROZEN", "CLEARED"}
 OPEN_STATUSES = {"OPEN", "MONITORING", "HELD", "ESCALATED"}
 PRUNE_EVERY_S = 30
@@ -41,6 +49,9 @@ class Engine:
         self.expiry_task: Optional[asyncio.Task] = None
         self.gen = 0  # bumped on reset: queued events from an older generation are discarded
         self.alerts_cache: dict[str, dict[str, Any]] = {}  # account_id -> {alert_id, tier, score, status, hold_until}
+        self.mode = "SHADOW"
+        self.mode_changed_at: Optional[datetime] = None
+        self.mode_changed_by: Optional[str] = None
         self._reset_counters()
 
     def _reset_counters(self) -> None:
@@ -51,12 +62,17 @@ class Engine:
         self.static_rings: set[str] = set()
         self.static_flagged: set[str] = set()
         self.money_protected = 0.0
+        self.shadow_protected = 0.0
+        self.fp_prevented: set[str] = set()
         self.event_seq = 0
         self._last_prune = time.monotonic()
 
     # ---------- lifecycle ----------
     async def load(self) -> None:
         """Rebuild graph + account cache from Mongo (last 24h of transactions)."""
+        cfg = await db[SETTINGS].find_one({"key": "mode"}, {"_id": 0})
+        if cfg:
+            self.mode, self.mode_changed_at, self.mode_changed_by = cfg["value"], cfg.get("at"), cfg.get("by")
         g = TxnGraph()
         g.set_accounts(await db[ACCOUNTS].find({}, {"_id": 0}).to_list(None))
         since = datetime.now(timezone.utc) - timedelta(hours=24)
@@ -72,8 +88,9 @@ class Engine:
         # alert cache (no per-event alert lookups) + live hold expiry times into the account cache
         self.alerts_cache = {}
         async for a in db[ALERTS].find({}, {"_id": 0, "account_id": 1, "alert_id": 1, "tier": 1, "score": 1,
-                                            "status": 1, "hold_until": 1}):
+                                            "status": 1, "hold_until": 1, "shadow_hold_until": 1}):
             a["hold_until"] = aware(a["hold_until"]) if a.get("hold_until") else None
+            a["shadow_hold_until"] = aware(a["shadow_hold_until"]) if a.get("shadow_hold_until") else None
             self.alerts_cache[a["account_id"]] = a
             if a["hold_until"] and a["account_id"] in g.accounts:
                 g.accounts[a["account_id"]]["hold_until"] = a["hold_until"]
@@ -81,6 +98,11 @@ class Engine:
             [{"$match": {"blocked": True}}, {"$group": {"_id": None, "s": {"$sum": "$amount"}}}]
         ).to_list(1)
         self.money_protected = round(agg[0]["s"], 2) if agg else 0.0
+        agg = await db[TRANSACTIONS].aggregate(
+            [{"$match": {"shadow_would_block": True}}, {"$group": {"_id": None, "s": {"$sum": "$amount"}}}]
+        ).to_list(1)
+        self.shadow_protected = round(agg[0]["s"], 2) if agg else 0.0
+        self.fp_prevented = set(await db[ACCOUNTS].distinct("account_id", {"safeguard_prevented": True}))
         self.events_processed = self.event_seq = await db[TRANSACTIONS].count_documents(
             {"seed": {"$ne": True}, "blocked": {"$ne": True}})
         # only rings whose own activity pushed a member to HOLD+ (marked on the txn at detection time)
@@ -138,8 +160,43 @@ class Engine:
                                                 actor="auto", note="15-minute outbound hold expired", at=now).model_dump())
         return len(expired)
 
+    async def set_mode(self, mode: str, by: Optional[str]) -> None:
+        """Switch SHADOW/ENFORCE. Entering SHADOW releases every temporary outbound hold (frozen stays: bank-authorized)."""
+        async with self.lock:
+            now = datetime.now(timezone.utc)
+            self.mode, self.mode_changed_at, self.mode_changed_by = mode, now, by
+            await db[SETTINGS].update_one({"key": "mode"}, {"$set": {"value": mode, "at": now, "by": by}}, upsert=True)
+            if mode != "SHADOW":
+                return
+            for aid, m in self.graph.accounts.items():
+                if m.get("status") == "held":
+                    m["status"], m["hold_until"] = "active", None
+            await db[ACCOUNTS].update_many({"status": "held"}, {"$set": {"status": "active"}})
+            for a in self.alerts_cache.values():
+                if a.get("hold_until"):
+                    a["shadow_hold_until"], a["hold_until"] = a["hold_until"], None
+            await db[ALERTS].update_many({"hold_until": {"$ne": None}}, [
+                {"$set": {"shadow_hold_until": "$hold_until", "hold_until": None, "updated_at": now}}])
+
+    async def _set_state(self, aid: str, alert_id: str, alert_status: Optional[str], acct_status: Optional[str],
+                         hold_until, act: str, note: str, actor: str = "investigator", extra: Optional[dict] = None) -> None:
+        now = datetime.now(timezone.utc)
+        m = self.graph.accounts.get(aid)
+        if m is not None and acct_status is not None:  # in-memory first so blocking takes effect immediately
+            m["status"], m["hold_until"] = acct_status, hold_until
+        a_doc = self.alerts_cache.get(aid)
+        if alert_status and a_doc:
+            upd = {"status": alert_status, "hold_until": hold_until, "updated_at": now, **(extra or {})}
+            a_doc.update(status=alert_status, hold_until=hold_until, **{k: v for k, v in (extra or {}).items()
+                                                                       if k == "shadow_hold_until"})
+            await db[ALERTS].update_one({"account_id": aid}, {"$set": upd})
+        if acct_status is not None:
+            await db[ACCOUNTS].update_one({"account_id": aid}, {"$set": {"status": acct_status}})
+        await db[ACTIONS].insert_one(Action(alert_id=a_doc["alert_id"] if a_doc else alert_id, account_id=aid,
+                                            action=act, actor=actor, note=note, at=now).model_dump())  # type: ignore[arg-type]
+
     async def apply_action(self, alert_id: str, action: str, note: Optional[str]) -> Optional[list[str]]:
-        """Investigator triage. Returns frozen account ids (freeze_ring) or [] ; None if alert missing."""
+        """Investigator triage (non-destructive). Freezes go through the maker-checker approvals flow."""
         async with self.lock:
             alert = await db[ALERTS].find_one({"alert_id": alert_id}, {"_id": 0})
             if not alert:
@@ -149,39 +206,73 @@ class Engine:
             meta = self.graph.accounts.get(acc, {})
             hold = now + timedelta(minutes=HOLD_MINUTES)
             note = note or ""
-            frozen: list[str] = []
-
-            async def set_state(aid: str, alert_status: Optional[str], acct_status: str, hold_until, act: str, n: str):
-                m = self.graph.accounts.get(aid)
-                if m is not None:  # in-memory first so blocking takes effect immediately
-                    m["status"], m["hold_until"] = acct_status, hold_until
-                a_doc = self.alerts_cache.get(aid)
-                if alert_status and a_doc:
-                    a_doc.update(status=alert_status, hold_until=hold_until)
-                    await db[ALERTS].update_one({"account_id": aid}, {"$set": {
-                        "status": alert_status, "hold_until": hold_until, "updated_at": now}})
-                await db[ACCOUNTS].update_one({"account_id": aid}, {"$set": {"status": acct_status}})
-                await db[ACTIONS].insert_one(Action(alert_id=a_doc["alert_id"] if a_doc else alert_id, account_id=aid,
-                                                    action=act, actor="investigator", note=n, at=now).model_dump())
+            shadow = self.mode == "SHADOW"
+            frozen = meta.get("status") == "frozen"
 
             if action == "monitor":
-                await set_state(acc, "MONITORING", "active", None, "MONITOR", note)
-            elif action == "hold":
-                await set_state(acc, "HELD", "held", hold, "HOLD_15M", note or "Outbound debits held for 15 minutes")
-            elif action == "escalate":
-                keep = meta.get("hold_until") if meta.get("status") in ("held", "frozen") else None
-                st = "frozen" if meta.get("status") == "frozen" else "held"
-                await set_state(acc, "ESCALATED", st, None if st == "frozen" else (keep or hold), "ESCALATE",
-                                note or "Escalated to fraud operations")
+                await self._set_state(acc, alert_id, "MONITORING", None if frozen else "active", None, "MONITOR", note,
+                                      extra={"shadow_hold_until": None})
+            elif action in ("hold", "escalate"):
+                status = "HELD" if action == "hold" else "ESCALATED"
+                act = "HOLD_15M" if action == "hold" else "ESCALATE"
+                if shadow:
+                    await self._set_state(acc, alert_id, status, None, None, f"SHADOW_{act}",
+                                          note or "Shadow Mode: recommendation recorded, no live hold applied",
+                                          extra={"shadow_hold_until": hold, "shadow_recommended_action":
+                                                 "WOULD_HOLD_15M" if action == "hold" else "WOULD_ESCALATE"})
+                elif frozen:
+                    await self._set_state(acc, alert_id, status, "frozen", None, act, note or "Account already frozen")
+                else:
+                    keep = meta.get("hold_until") if action == "escalate" and meta.get("status") == "held" else None
+                    await self._set_state(acc, alert_id, status, "held", keep or hold, act,
+                                          note or ("Outbound debits held for 15 minutes" if action == "hold"
+                                                   else "Escalated to fraud operations"))
             elif action == "clear":
-                await set_state(acc, "CLEARED", "active", None, "CLEAR_FALSE_POSITIVE", note or "Cleared as false positive")
-            elif action == "freeze_ring":
-                targets = await self.freeze_targets(acc)
-                for aid in targets:
-                    await set_state(aid, "FROZEN", "frozen", None, "FREEZE_RING",
-                                    note or (f"Frozen as part of ring around {acc}" if aid == acc else f"Linked account {aid} frozen with ring around {acc}"))
-                    frozen.append(aid)
-            return frozen
+                await self._set_state(acc, alert_id, "CLEARED", "active", None, "CLEAR_FALSE_POSITIVE",
+                                      note or "Cleared as false positive", extra={"shadow_hold_until": None})
+            return []
+
+    async def execute_approved(self, approval: dict[str, Any], authorizer: str) -> list[str]:
+        """Runs ONLY after an explicit Checker approval. Freeze or extend hold on the approved target accounts."""
+        async with self.lock:
+            done: list[str] = []
+            acc, kind = approval["account_id"], approval["action_type"]
+            for aid in approval["target_accounts"]:
+                m = self.graph.accounts.get(aid)
+                if m is None:
+                    continue
+                note = (f"{kind} {approval['approval_id']} approved by {authorizer}: "
+                        f"{'subject account' if aid == acc else f'linked to {acc}'}")
+                if kind == "EXTEND_HOLD":
+                    until = datetime.now(timezone.utc) + timedelta(hours=24)
+                    await self._set_state(aid, approval["alert_id"], "HELD", "held", until, "HOLD_EXTENDED_BY_AUTHORIZER",
+                                          note)
+                else:
+                    await self._set_state(aid, approval["alert_id"], "FROZEN", "frozen", None,
+                                          "FREEZE_APPROVED_BY_AUTHORIZER", note)
+                done.append(aid)
+            return done
+
+    async def restore_account(self, aid: str, alert_id: Optional[str], act: str, note: str) -> None:
+        async with self.lock:
+            await self._set_state(aid, alert_id or "", "CLEARED", "active", None, act, note,
+                                  extra={"shadow_hold_until": None})
+
+    def profile(self, aid: str) -> dict[str, Any]:
+        m = self.graph.accounts.get(aid, {})
+        G = self.graph.G
+        out_deg = G.out_degree(aid) if aid in G else 0
+        in_deg = G.in_degree(aid) if aid in G else 0
+        role = m.get("account_type", "savings")
+        warnings = []
+        if role in ("merchant", "trader"):
+            warnings.append(f"{role.upper()} account: legitimate business volume likely")
+        if out_deg == 0 and in_deg > 0:
+            warnings.append("RECEIVE-ONLY account: never sends money (possible victim or recovery sink)")
+        return {"account_id": aid, "holder_name": m.get("holder_name", aid), "account_type": role,
+                "status": m.get("status", "active"), "tier": m.get("tier", "NORMAL"),
+                "is_receive_only": out_deg == 0 and in_deg > 0, "is_blacklisted": bool(m.get("is_blacklisted")),
+                "blacklist_source": m.get("blacklist_source"), "warnings": warnings}
 
     async def freeze_targets(self, acc: str) -> list[str]:
         """Exact Freeze Ring set (shared by preview + action): focus + accounts within 2 hops over
@@ -309,8 +400,11 @@ class Engine:
         f = extract(self.graph, acc)
         s = score(f)
         prev_score, prev_tier = meta.get("risk_score", 0), meta.get("tier", "NORMAL")
+        if s["safeguard_applied"] and acc not in self.fp_prevented:
+            self.fp_prevented.add(acc)
+            writes.append(db[ACCOUNTS].update_one({"account_id": acc}, {"$set": {"safeguard_prevented": True}}))
 
-        if s["score"] < 40:
+        if s["tier"] == "NORMAL":
             if prev_tier == "NORMAL" and s["score"] != prev_score:
                 meta["risk_score"] = s["score"]
                 writes.append(db[ACCOUNTS].update_one({"account_id": acc}, {"$set": {"risk_score": s["score"]}}))
@@ -324,19 +418,23 @@ class Engine:
                       writes: list[Awaitable[Any]]) -> None:
         now = datetime.now(timezone.utc)
         tier = s["tier"]
-        holds = tier in ("HOLD", "ESCALATE")
+        shadow = self.mode == "SHADOW"
+        status_map = SHADOW_TIER_STATUS if shadow else TIER_STATUS
+        holds = tier in ("HOLD", "ESCALATE") and not f.get("is_receive_only")
         meta["risk_score"], meta["tier"] = s["score"], tier
         expl = explain(f, s)
         existing = self.alerts_cache.get(acc)
         actions: list[Action] = []
+        rec = SHADOW_ACTION[tier]
 
         if existing is None:
-            status = TIER_STATUS[tier]
-            hold_until = now + timedelta(minutes=HOLD_MINUTES) if holds else None
+            status = status_map[tier]
+            hold_until = now + timedelta(minutes=HOLD_MINUTES) if holds and not shadow else None
+            shadow_hold = now + timedelta(minutes=HOLD_MINUTES) if holds and shadow else None
             alert = Alert(
                 account_id=acc, score=s["score"], tier=tier, patterns=s["patterns"], reasons=expl["reasons"],
-                summary=expl["summary"], features=f, status=status, hold_until=hold_until,
-                created_at=now, updated_at=now,
+                summary=expl["summary"], features=f, status=status, hold_until=hold_until, mode_at_detection=self.mode,
+                shadow_recommended_action=rec, shadow_hold_until=shadow_hold, created_at=now, updated_at=now,
             )
             alert_id = alert.alert_id
             actions.append(Action(alert_id=alert_id, account_id=acc, action="AUTO_ALERT_CREATED", actor="auto",
@@ -346,23 +444,30 @@ class Engine:
             escalated = TIER_RANK[tier] > TIER_RANK[existing["tier"]]
             status = existing["status"]
             hold_until = existing.get("hold_until")
+            shadow_hold = existing.get("shadow_hold_until")
             if escalated and status not in MANUAL_FINAL:
-                status = TIER_STATUS[tier]
-                if holds and hold_until is None:
+                status = status_map[tier]
+                if holds and not shadow and hold_until is None:
                     hold_until = now + timedelta(minutes=HOLD_MINUTES)
+                if holds and shadow and shadow_hold is None:
+                    shadow_hold = now + timedelta(minutes=HOLD_MINUTES)
             if escalated:
                 actions.append(Action(alert_id=alert_id, account_id=acc, action="AUTO_TIER_ESCALATED", actor="auto",
                                       note=f"{existing['tier']} → {tier} ({existing['score']} → {s['score']})", at=now))
 
-        auto_hold = holds and meta.get("status") == "active" and status not in MANUAL_FINAL and (
-            existing is None or TIER_RANK[tier] > TIER_RANK[existing["tier"]]
-        )  # only on creation / escalation, so an investigator's Monitor decision isn't overridden
+        fresh = existing is None or TIER_RANK[tier] > TIER_RANK[existing["tier"]]
+        # automation is capped at a temporary outbound hold; never frozen, never in SHADOW
+        auto_hold = (not shadow and holds and meta.get("status") == "active" and status not in MANUAL_FINAL
+                     and fresh)  # only on creation / escalation, so an investigator's Monitor decision isn't overridden
         if auto_hold:
             meta["status"] = "held"
             meta["hold_until"] = hold_until
             actions.append(Action(alert_id=alert_id, account_id=acc, action="AUTO_HOLD", actor="auto",
-                                  note=f"Outbound debits held for {HOLD_MINUTES} minutes; inbound credits unaffected.",
+                                  note=f"Temporary {HOLD_MINUTES}-minute outbound review hold; inbound credits unaffected.",
                                   at=now))
+        elif shadow and holds and fresh and status not in MANUAL_FINAL:
+            actions.append(Action(alert_id=alert_id, account_id=acc, action=f"SHADOW_{rec}", actor="auto",
+                                  note="Shadow Mode: recommendation recorded only. Account status unchanged.", at=now))
 
         subgraph = self.graph.build_subgraph(acc)  # after meta update so the focus node shows the new tier
         if existing is None:
@@ -370,16 +475,14 @@ class Engine:
             doc["subgraph"] = subgraph
             writes.append(db[ALERTS].insert_one(doc))
         else:
-            writes.append(db[ALERTS].update_one(
-                {"account_id": acc},
-                {"$set": {
-                    "score": s["score"], "tier": tier, "patterns": s["patterns"], "reasons": expl["reasons"],
-                    "summary": expl["summary"], "features": f, "subgraph": subgraph, "status": status,
-                    "hold_until": hold_until, "updated_at": now,
-                }},
-            ))
+            upd = {"score": s["score"], "tier": tier, "patterns": s["patterns"], "reasons": expl["reasons"],
+                   "summary": expl["summary"], "features": f, "subgraph": subgraph, "status": status,
+                   "hold_until": hold_until, "shadow_hold_until": shadow_hold, "updated_at": now}
+            if fresh:
+                upd["shadow_recommended_action"] = rec
+            writes.append(db[ALERTS].update_one({"account_id": acc}, {"$set": upd}))
         self.alerts_cache[acc] = {"account_id": acc, "alert_id": alert_id, "tier": tier, "score": s["score"],
-                                  "status": status, "hold_until": hold_until}
+                                  "status": status, "hold_until": hold_until, "shadow_hold_until": shadow_hold}
         acct_set: dict[str, Any] = {"risk_score": s["score"], "tier": tier}
         if auto_hold:
             acct_set["status"] = "held"
@@ -421,17 +524,24 @@ class Engine:
 engine = Engine()
 
 
-def _sender_blocked(acc: str, now: datetime) -> bool:
-    """Outbound debits from held (until hold_until) or frozen accounts are blocked; inbound is unaffected."""
+def _sender_state(acc: str, now: datetime) -> Optional[str]:
+    """'block' = live debit stopped (frozen always; held only in ENFORCE). 'shadow' = SHADOW mode would have blocked."""
     m = engine.graph.accounts.get(acc)
     if not m:
-        return False
+        return None
     if m.get("status") == "frozen":
-        return True
-    if m.get("status") == "held":
+        return "block"  # frozen only ever follows an explicit Checker approval
+    if m.get("status") == "held" and engine.mode == "ENFORCE":
         until = m.get("hold_until")
-        return until is None or until > now
-    return False
+        if until is None or until > now:
+            return "block"
+    if engine.mode == "SHADOW":
+        a = engine.alerts_cache.get(acc)
+        if a and a.get("status") not in MANUAL_FINAL:
+            until = a.get("shadow_hold_until")
+            if (until and until > now) or a.get("status") == "ESCALATED":
+                return "shadow"
+    return None
 
 
 async def ingest_transactions(txns: list[dict[str, Any]]) -> int:
@@ -440,14 +550,29 @@ async def ingest_transactions(txns: list[dict[str, Any]]) -> int:
     gen = engine.gen  # captured before the insert: a reset during the await makes this batch stale
     now = datetime.now(timezone.utc)
     docs = [Transaction(**t).model_dump() for t in txns]
+    shadow_hits: dict[str, float] = defaultdict(float)
     for d in docs:
-        if _sender_blocked(d["from_account"], now):
+        st = _sender_state(d["from_account"], now)
+        if st == "block":
             d["blocked"] = True
             engine.money_protected = round(engine.money_protected + d["amount"], 2)
+        elif st == "shadow":
+            d["shadow_would_block"] = True
+            engine.shadow_protected = round(engine.shadow_protected + d["amount"], 2)
+            shadow_hits[d["from_account"]] += d["amount"]
     await db[TRANSACTIONS].insert_many([dict(d) for d in docs])  # insert_many adds _id to its own copies
     if engine.gen != gen:  # Reset Demo ran while inserting: drop this pre-reset batch
         await db[TRANSACTIONS].delete_many({"txn_id": {"$in": [d["txn_id"] for d in docs]}})
         return 0
+    for acc, amt in shadow_hits.items():
+        a = engine.alerts_cache.get(acc)
+        await db[ALERTS].update_one({"account_id": acc}, {
+            "$inc": {"shadow_would_protect_inr": round(amt, 2)},
+            "$set": {"shadow_recommended_action": "WOULD_BLOCK_CASHOUT", "updated_at": now}})
+        await db[ACTIONS].insert_one(Action(alert_id=a["alert_id"] if a else None, account_id=acc,
+                                            action="SHADOW_WOULD_BLOCK_CASHOUT", actor="auto",
+                                            note=f"Shadow Mode: would have blocked ₹{amt:,.0f} outbound debit; "
+                                                 "transfer allowed (read-only tap).", at=now).model_dump())
     engine.enqueue([d for d in docs if not d["blocked"]], gen)  # blocked money never moved: keep it out of the graph
     return len(docs)
 

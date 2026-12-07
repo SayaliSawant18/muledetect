@@ -12,6 +12,7 @@ import {
 import type { Features, GraphEdge, GraphNode, Subgraph } from "@/lib/types";
 import { TIER_HEX, TIER_LABEL, clock, inr } from "@/lib/format";
 import { Badge, ErrorBanner, Skeleton, cn } from "@/components/ds/primitives";
+import AccountBadges from "@/components/AccountBadges";
 
 type VizMode = "flow" | "network";
 
@@ -883,6 +884,28 @@ export default function MoneyTrail({
         />
       ) : (
         <NetworkClusterCanvas graph={graph} focusId={focusId} onSelectNode={onSelectNode} />
+      )}
+
+      {graph && graph.nodes.length > 0 && (
+        <div className="border-t border-line px-4 py-2.5" data-testid="trail-node-profiles">
+          <div className="mb-1.5 text-[11.5px] font-medium text-ink-muted">Account profiles in this trail</div>
+          <div className="flex flex-wrap gap-1.5">
+            {graph.nodes.slice(0, 24).map((n) => (
+              <button
+                key={n.id}
+                onClick={() => onSelectNode(n.id)}
+                data-testid={`trail-node-${n.id}`}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-[6px] border px-2 py-1 text-left transition-colors hover:bg-subtle",
+                  n.id === focusId ? "border-accent bg-accent-soft" : "border-line",
+                )}
+              >
+                <span className="font-mono text-[11.5px] text-ink">{n.id}</span>
+                <AccountBadges type={n.account_type} receiveOnly={n.is_receive_only} blacklisted={n.is_blacklisted} blacklistSource={n.blacklist_source} compact idPrefix={`node-${n.id}`} />
+              </button>
+            ))}
+          </div>
+        </div>
       )}
 
       {/* Contextual Ring Callouts: Circular Loop & Shared Device */}

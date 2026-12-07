@@ -11,9 +11,10 @@ import {
   Lock,
   MoreHorizontal,
   ShieldCheck,
+  Timer,
   TriangleAlert,
 } from "lucide-react";
-import type { AlertView, FeatureReport, Subgraph, TriageAction } from "@/lib/types";
+import type { AlertView, ApprovalType, EngineMode, FeatureReport, FreezePreview, Subgraph, TriageAction } from "@/lib/types";
 import {
   STATUS_LABEL,
   STATUS_TONE,
@@ -30,12 +31,15 @@ import {
   Badge,
   Button,
   ErrorBanner,
-  Modal,
   Skeleton,
   Surface,
   type MenuOption,
 } from "@/components/ds/primitives";
 import MoneyTrail from "@/components/MoneyTrail";
+import AccountBadges from "@/components/AccountBadges";
+import FundTracePanel from "@/components/FundTracePanel";
+import FreezeRequestModal from "@/components/FreezeRequestModal";
+import ClassificationCheck from "@/components/ClassificationCheck";
 
 export default function CaseDetail({
   alert,
@@ -50,9 +54,12 @@ export default function CaseDetail({
   hops,
   onHops,
   onSelectNode,
-  freezeTargets,
+  freezePreview,
   freezeLoading,
   onFreezeOpen,
+  freezeBusy,
+  onRequestFreeze,
+  mode,
   busy,
   error,
   onRetry,
@@ -75,9 +82,12 @@ export default function CaseDetail({
   hops: 1 | 2;
   onHops: (h: 1 | 2) => void;
   onSelectNode: (id: string) => void;
-  freezeTargets: string[];
+  freezePreview?: FreezePreview;
   freezeLoading: boolean;
   onFreezeOpen: () => void;
+  freezeBusy: boolean;
+  onRequestFreeze: (kind: ApprovalType, note: string) => Promise<unknown>;
+  mode?: EngineMode;
   busy: boolean;
   error: boolean;
   onRetry: () => void;
@@ -88,7 +98,7 @@ export default function CaseDetail({
   onBack?: () => void;
   now: number;
 }) {
-  const [confirmFreeze, setConfirmFreeze] = useState(false);
+  const [freezeKind, setFreezeKind] = useState<ApprovalType | null>(null);
   const [timelineOpen, setTimelineOpen] = useState(false);
 
   const src = alert ?? report;
@@ -103,8 +113,13 @@ export default function CaseDetail({
     alert?.status === "ESCALATED" ||
     alert?.status === "FROZEN";
 
-  const linkedTargets = freezeTargets.filter((t) => t !== accountId);
-  const freezeCount = Math.max(1, freezeTargets.length);
+  const shadow = mode === "SHADOW";
+  const shadowHoldMs = alert?.shadow_hold_until ? new Date(alert.shadow_hold_until).getTime() - now : 0;
+  const shadowWouldBlock = shadow && !!alert && alert.status !== "CLEARED" && (shadowHoldMs > 0 || alert.status === "ESCALATED");
+  const openFreeze = (kind: ApprovalType) => {
+    onFreezeOpen();
+    setFreezeKind(kind);
+  };
 
   if (error && !src) {
     return (
@@ -146,6 +161,20 @@ export default function CaseDetail({
           hint: "Release debit hold and keep silent tracking active",
           icon: <Eye className="size-3.5 text-accent" />,
           onSelect: () => onAction("monitor"),
+        },
+        {
+          id: "request-freeze-account-button",
+          label: "Request Account Freeze (Maker)",
+          hint: "Subject account only; needs Checker approval",
+          icon: <Lock className="size-3.5 text-ink" />,
+          onSelect: () => openFreeze("FREEZE_ACCOUNT"),
+        },
+        {
+          id: "request-extend-hold-button",
+          label: "Request 24h Hold Extension (Maker)",
+          hint: "Extends outbound review hold after Checker approval",
+          icon: <Timer className="size-3.5 text-[#B45309]" />,
+          onSelect: () => openFreeze("EXTEND_HOLD"),
         },
         {
           id: "triage-hold-button",
@@ -229,10 +258,22 @@ export default function CaseDetail({
                 </Badge>
                 {alert && (
                   <Badge tone={STATUS_TONE[alert.status]} testId="risk-status-badge">
-                    {STATUS_LABEL[alert.status]}
+                    {shadow && alert.status === "HELD" && !alert.hold_until ? "Shadow Hold" : STATUS_LABEL[alert.status]}
+                  </Badge>
+                )}
+                {alert?.shadow_recommended_action && shadow && (
+                  <Badge tone="frozen" testId="shadow-recommendation-badge">
+                    Shadow: {alert.shadow_recommended_action.replaceAll("_", " ")}
                   </Badge>
                 )}
               </div>
+              <AccountBadges
+                type={alert?.account_type ?? f?.account_role}
+                receiveOnly={alert?.is_receive_only ?? f?.is_receive_only}
+                blacklisted={alert?.is_blacklisted ?? f?.is_blacklisted}
+                blacklistSource={alert?.blacklist_source ?? f?.blacklist_source}
+                idPrefix="case"
+              />
 
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-ink-secondary">
                 <span className="font-mono text-ink" data-testid="risk-account-id">
@@ -248,7 +289,7 @@ export default function CaseDetail({
             {/* Restrained Contextual Actions (max 2 primary buttons + overflow menu) */}
             {alert ? (
               <div className="flex flex-wrap items-center gap-2">
-                {isHeldOrFrozen ? (
+                {isHeldOrFrozen || shadowWouldBlock ? (
                   <Button
                     variant="safe"
                     size="md"
@@ -257,7 +298,7 @@ export default function CaseDetail({
                     data-testid="test-cashout-button"
                   >
                     <ShieldCheck className="size-4" aria-hidden="true" />
-                    Test Cash-Out Block
+                    {shadowWouldBlock && !isHeldOrFrozen ? "Test Cash-Out (Shadow)" : "Test Cash-Out Block"}
                   </Button>
                 ) : (
                   <Button
@@ -268,7 +309,7 @@ export default function CaseDetail({
                     data-testid="triage-primary-hold"
                   >
                     <Hourglass className="size-4" aria-hidden="true" />
-                    Hold Outbound 15m
+                    {shadow ? "Record Hold (Shadow)" : "Hold Outbound 15m"}
                   </Button>
                 )}
 
@@ -277,14 +318,11 @@ export default function CaseDetail({
                     variant="dark"
                     size="md"
                     disabled={busy}
-                    data-testid="triage-freeze_ring-button"
-                    onClick={() => {
-                      onFreezeOpen();
-                      setConfirmFreeze(true);
-                    }}
+                    data-testid="request-bank-freeze-button"
+                    onClick={() => openFreeze("FREEZE_RING")}
                   >
                     <Lock className="size-3.5" aria-hidden="true" />
-                    Freeze Ring
+                    Request Bank Freeze (Maker)
                   </Button>
                 )}
 
@@ -306,6 +344,20 @@ export default function CaseDetail({
           <p className="mt-4 max-w-3xl text-[14px] leading-relaxed text-ink-secondary" data-testid="risk-summary">
             {src.summary}
           </p>
+
+          {shadowWouldBlock && !holdActive && (
+            <div
+              data-testid="shadow-hold-banner"
+              className="mt-4 flex items-center gap-2 rounded-[6px] border border-[#D1D5DB] bg-[#F3F4F6] px-3.5 py-2 text-[13px] text-[#1F2937]"
+            >
+              <Eye className="size-4 shrink-0" aria-hidden="true" />
+              <span>
+                Shadow Mode: MuleDetect would hold outbound debits here
+                {shadowHoldMs > 0 ? <> for <strong className="font-mono tabular-nums">{countdown(shadowHoldMs)}</strong></> : ""}. The customer&apos;s account is untouched.
+                {alert && alert.shadow_would_protect_inr > 0 && <> Would have protected <strong className="font-mono">{inr(alert.shadow_would_protect_inr)}</strong>.</>}
+              </span>
+            </div>
+          )}
 
           {holdActive && (
             <div
@@ -335,6 +387,10 @@ export default function CaseDetail({
           onRetry={onGraphRetry}
         />
 
+        {alert && <FundTracePanel alertId={alert.alert_id} onSelect={onSelectNode} />}
+
+        {f && <ClassificationCheck f={f} />}
+
         {/* Evidence + 4 Key Indicators */}
         <Surface className="divide-y divide-line">
           <div className="p-6">
@@ -356,7 +412,13 @@ export default function CaseDetail({
               </p>
             ) : (
               <ul className="mt-4 divide-y divide-line" data-testid="reason-list">
-                {reasons.map((r) => (
+                {reasons.map((r) => r.points === 0 ? (
+                  <li key={r.signal} data-testid={`reason-${r.signal}`} className="flex items-start gap-3 py-3 first:pt-0 last:pb-0">
+                    <ShieldCheck className="mt-0.5 size-4 shrink-0 text-[#047857]" aria-hidden="true" />
+                    <span className="text-[13.5px] leading-relaxed text-[#065F46]">{r.text}</span>
+                    <span className="ml-auto shrink-0 rounded-[6px] border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-0.5 text-[11.5px] font-medium text-[#047857]">Safeguard</span>
+                  </li>
+                ) : (
                   <li
                     key={r.signal}
                     data-testid={`reason-${r.signal}`}
@@ -498,54 +560,18 @@ export default function CaseDetail({
         )}
       </div>
 
-      {/* Freeze Ring Confirmation Modal */}
-      <Modal
-        open={confirmFreeze}
-        onClose={() => setConfirmFreeze(false)}
-        title="Freeze linked mule ring?"
-        description={`Freezing blocks all outbound debits on ${accountId} and ${linkedTargets.length} linked suspect account${linkedTargets.length === 1 ? "" : "s"} until an investigator releases them.`}
-        testId="freeze-confirm-dialog"
-        footer={
-          <>
-            <Button variant="secondary" onClick={() => setConfirmFreeze(false)}>
-              Cancel
-            </Button>
-            <Button
-              variant="dark"
-              disabled={freezeLoading || freezeTargets.length === 0}
-              data-testid="freeze-confirm-button"
-              onClick={() => {
-                setConfirmFreeze(false);
-                onAction("freeze_ring");
-              }}
-            >
-              <Lock className="size-3.5" aria-hidden="true" />
-              Freeze {freezeCount} account{freezeCount === 1 ? "" : "s"}
-            </Button>
-          </>
-        }
-      >
-        {freezeLoading ? (
-          <Skeleton className="h-12 w-full" />
-        ) : (
-          <div className="space-y-2">
-            <div className="text-[12.5px] font-medium text-ink-secondary">
-              Accounts included in this ring action:
-            </div>
-            <div className="flex flex-wrap gap-2" data-testid="freeze-target-list">
-              {freezeTargets.map((id) => (
-                <span
-                  key={id}
-                  className="rounded-[6px] border border-line bg-subtle px-2.5 py-1 font-mono text-[12px] font-medium text-ink"
-                >
-                  {id}
-                  {id === accountId ? " (subject)" : ""}
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-      </Modal>
+      <FreezeRequestModal
+        open={freezeKind !== null}
+        onClose={() => setFreezeKind(null)}
+        kind={freezeKind ?? "FREEZE_RING"}
+        preview={freezePreview}
+        loading={freezeLoading}
+        busy={freezeBusy}
+        onSubmit={(note) => {
+          if (!freezeKind) return;
+          onRequestFreeze(freezeKind, note).then(() => setFreezeKind(null)).catch(() => {});
+        }}
+      />
     </div>
   );
 }

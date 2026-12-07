@@ -6,6 +6,11 @@ import { apiGet, apiPost, describeApiError } from "@/lib/api";
 import type {
   ActionResult,
   AlertView,
+  ApprovalRequest,
+  ApprovalType,
+  EngineMode,
+  Me,
+  ModeStatus,
   CashoutResult,
   EvidencePacket,
   FreezePreview,
@@ -25,13 +30,21 @@ import CaseDetail from "@/components/CaseDetail";
 import LiveFeedView from "@/components/LiveFeedView";
 import BenchmarksView from "@/components/BenchmarksView";
 import GuideModal from "@/components/GuideModal";
+import ApprovalsView from "@/components/ApprovalsView";
+import GrievancesDesk from "@/components/GrievancesDesk";
+import StaffView from "@/components/StaffView";
 
-const ACTION_FEEDBACK: Record<Exclude<TriageAction, "freeze_ring">, string> = {
+const ACTION_FEEDBACK: Record<TriageAction, string> = {
   monitor: "Account moved to Monitor. Outbound debits are open.",
   hold: "Outbound debits paused for 15 minutes. Inbound credits remain open.",
   escalate: "Case escalated to Fraud Ops with outbound hold active.",
   clear: "Alert closed as false positive and account access restored.",
 };
+const SHADOW_FEEDBACK: Partial<Record<TriageAction, string>> = {
+  hold: "Shadow Mode: hold recommendation recorded. No live debit was paused.",
+  escalate: "Shadow Mode: case escalated for review. Customer account untouched.",
+};
+const TABS: DeskTab[] = ["cases", "feed", "benchmarks", "approvals", "grievances", "staff"];
 
 let autoDemoTriggered = false;
 
@@ -39,7 +52,7 @@ export default function Desk() {
   const qc = useQueryClient();
   const [tab, setTab] = useState<DeskTab>(() => {
     const q = new URLSearchParams(window.location.search).get("tab");
-    return q === "feed" || q === "benchmarks" ? q : "cases";
+    return TABS.includes(q as DeskTab) ? (q as DeskTab) : "cases";
   });
   const [sel, setSel] = useState<Selection>(null);
   const [history, setHistory] = useState<string[]>([]);
@@ -77,6 +90,36 @@ export default function Desk() {
   }, [alerts, sel]);
 
   const refreshAll = () => qc.invalidateQueries();
+
+  const meQ = useQuery({ queryKey: ["me"], queryFn: () => apiGet<Me>("/me"), staleTime: 30_000, retry: 2 });
+  const modeQ = useQuery({ queryKey: ["mode"], queryFn: () => apiGet<ModeStatus>("/system/mode"), refetchInterval: 5000 });
+  const mode: EngineMode | undefined = modeQ.data?.mode ?? poll.metrics.data?.mode;
+
+  const modeMut = useMutation({
+    mutationFn: (m: EngineMode) => apiPost<ModeStatus>("/system/mode", { mode: m }),
+    onSuccess: (r) => {
+      qc.setQueryData(["mode"], r);
+      toast.success(r.mode === "SHADOW" ? "Shadow Mode on: read-only intelligence tap" : "Enforce Mode on: temporary review holds active", { description: r.description });
+      refreshAll();
+    },
+    onError: (err) => toast.error("Mode change failed", { description: describeApiError(err, "change the engine mode") }),
+  });
+
+  const freezeReqMut = useMutation({
+    mutationFn: ({ kind, note }: { kind: ApprovalType; note: string }) =>
+      apiPost<ApprovalRequest>(`/alerts/${sel?.alertId}/freeze-request`, {
+        action_type: kind,
+        justification_note: note,
+        requested_by: meQ.data?.name ?? meQ.data?.email ?? undefined,
+      }),
+    onSuccess: (r) => {
+      toast.success(`Request ${r.approval_id} sent to Checker`, {
+        description: `${r.target_accounts.length} account(s). Nothing is frozen until a Bank-Authorized Officer approves.`,
+      });
+      refreshAll();
+    },
+    onError: (err) => toast.error("Freeze request failed", { description: describeApiError(err, "create the freeze request") }),
+  });
 
   const freezePreview = useQuery({
     queryKey: ["freeze-preview", sel?.alertId],
@@ -143,14 +186,7 @@ export default function Desk() {
     mutationFn: (action: TriageAction) => apiPost<ActionResult>(`/alerts/${sel?.alertId}/action`, { action }),
     onSuccess: (r, action) => {
       qc.setQueryData(["alert", r.alert.alert_id], r.alert);
-      if (action === "freeze_ring") {
-        const count = r.frozen_accounts.length;
-        toast.success(`Frozen ${count} account${count === 1 ? "" : "s"} in mule ring`, {
-          description: r.frozen_accounts.join(", "),
-        });
-      } else {
-        toast.success(ACTION_FEEDBACK[action], { description: r.alert.account_id });
-      }
+      toast.success((mode === "SHADOW" && SHADOW_FEEDBACK[action]) || ACTION_FEEDBACK[action], { description: r.alert.account_id });
       refreshAll();
     },
     onError: (err) => toast.error("Triage action failed", { description: describeApiError(err, "apply the triage action") }),
@@ -162,6 +198,10 @@ export default function Desk() {
       if (r.blocked) {
         toast.success(`Blocked ${inr(r.amount)} outbound cash-out`, {
           description: `Total money protected: ${inr(r.money_protected)}`,
+        });
+      } else if (r.shadow_would_block) {
+        toast.success(`Shadow Mode: MuleDetect would have blocked ${inr(r.amount)}`, {
+          description: `Transfer allowed (read-only tap). Shadow protected total: ${inr(r.shadow_would_protect_inr)}`,
         });
       } else {
         toast.warning(`${inr(r.amount)} transfer completed — account is not currently held`);
@@ -224,8 +264,7 @@ export default function Desk() {
 
   const focusNode = poll.graph.data?.nodes.find((n) => n.id === sel?.accountId || n.is_focus);
   const focusName = focusNode?.name ?? alerts.find((a) => a.account_id === sel?.accountId)?.holder_name;
-  const freezeTargets =
-    freezePreview.data?.alert_id === sel?.alertId ? (freezePreview.data?.targets ?? []) : [];
+  const preview = freezePreview.data?.alert_id === sel?.alertId ? freezePreview.data : undefined;
   const detailError = sel?.alertId ? poll.alertDetail.isError : poll.features.isError;
   const offlineSeconds = offlineSince ? Math.max(0, Math.floor((now - offlineSince) / 1000)) : 0;
 
@@ -241,6 +280,10 @@ export default function Desk() {
         onSimulate={(p) => simMut.mutate(p)}
         onReset={() => resetMut.mutate()}
         onOpenGuide={() => setGuideOpen(true)}
+        mode={mode}
+        me={meQ.data}
+        modeBusy={modeMut.isPending}
+        onSetMode={(m) => modeMut.mutate(m)}
       />
 
       {poll.offline && (
@@ -268,6 +311,12 @@ export default function Desk() {
 
       {tab === "benchmarks" ? (
         <BenchmarksView m={poll.metrics.data} />
+      ) : tab === "approvals" ? (
+        <ApprovalsView me={meQ.data} now={now} onOpenCase={inspectAccount} />
+      ) : tab === "grievances" ? (
+        <GrievancesDesk now={now} onOpenCase={inspectAccount} />
+      ) : tab === "staff" && meQ.data?.can_manage_users ? (
+        <StaffView />
       ) : tab === "feed" ? (
         <LiveFeedView
           txns={poll.feed.data ?? []}
@@ -304,9 +353,12 @@ export default function Desk() {
               hops={hops}
               onHops={setHops}
               onSelectNode={inspectAccount}
-              freezeTargets={freezeTargets}
-              freezeLoading={freezePreview.isFetching}
+              freezePreview={preview}
+              freezeLoading={freezePreview.isFetching && !preview}
               onFreezeOpen={() => freezePreview.refetch()}
+              freezeBusy={freezeReqMut.isPending}
+              onRequestFreeze={(kind, note) => freezeReqMut.mutateAsync({ kind, note })}
+              mode={mode}
               busy={actionMut.isPending || cashoutMut.isPending}
               error={!!detailError}
               onRetry={() => (sel.alertId ? poll.alertDetail.refetch() : poll.features.refetch())}

@@ -4,12 +4,18 @@ import {
   BarChart3,
   BookOpen,
   Briefcase,
+  Eye,
+  MessageSquareWarning,
   Play,
   RotateCcw,
   ShieldAlert,
+  ShieldCheck,
   Square,
+  Stamp,
+  Users,
 } from "lucide-react";
-import type { Metrics, SimPattern, StreamStatus } from "@/lib/types";
+import { UserButton } from "@clerk/react";
+import type { EngineMode, Me, Metrics, SimPattern, StreamStatus } from "@/lib/types";
 import {
   ActionMenu,
   BrandMark,
@@ -19,13 +25,46 @@ import {
   type MenuOption,
 } from "@/components/ds/primitives";
 
-export type DeskTab = "cases" | "feed" | "benchmarks";
+export type DeskTab = "cases" | "feed" | "benchmarks" | "approvals" | "grievances" | "staff";
 
 const NAV_ITEMS: { id: DeskTab; label: string; icon: typeof Briefcase }[] = [
   { id: "cases", label: "Cases", icon: Briefcase },
+  { id: "approvals", label: "Approvals", icon: Stamp },
+  { id: "grievances", label: "Grievances", icon: MessageSquareWarning },
   { id: "feed", label: "Live Feed", icon: Activity },
   { id: "benchmarks", label: "Benchmarks", icon: BarChart3 },
+  { id: "staff", label: "Staff", icon: Users },
 ];
+
+export const SHADOW_PILL =
+  "Non-intrusive intelligence overlay alongside CBS / MuleHunter.ai — zero live customer disruption";
+
+function ModeSwitcher({ mode, me, busy, onSetMode }: { mode?: EngineMode; me?: Me; busy: boolean; onSetMode: (m: EngineMode) => void }) {
+  const canSwitch = !!me?.can_approve;
+  const opts: { id: EngineMode; label: string; icon: typeof Eye }[] = [
+    { id: "SHADOW", label: "Shadow Mode (Read-Only Tap)", icon: Eye },
+    { id: "ENFORCE", label: "Enforce Mode", icon: ShieldCheck },
+  ];
+  return (
+    <div className="flex rounded-[6px] bg-subtle p-0.5" role="group" aria-label="Engine mode" data-testid="mode-switcher"
+      title={canSwitch ? "Switch engine operating mode" : "Only a Checker can change the engine mode"}>
+      {opts.map((o) => {
+        const active = mode === o.id;
+        const Icon = o.icon;
+        return (
+          <button key={o.id} data-testid={`mode-option-${o.id.toLowerCase()}`} aria-pressed={active}
+            disabled={busy || !canSwitch || active} onClick={() => onSetMode(o.id)}
+            className={cn("flex h-7 items-center gap-1.5 rounded-[6px] px-2.5 text-[12px] font-medium transition-colors disabled:cursor-default",
+              active ? (o.id === "SHADOW" ? "bg-[#1F2937] text-white" : "bg-[#B45309] text-white") : "text-ink-secondary hover:text-ink")}>
+            <Icon className="size-3.5" aria-hidden="true" />
+            <span className="hidden 2xl:inline">{o.label}</span>
+            <span className="2xl:hidden">{o.id === "SHADOW" ? "Shadow" : "Enforce"}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 export default function TopBar({
   tab,
@@ -37,7 +76,15 @@ export default function TopBar({
   onSimulate,
   onReset,
   onOpenGuide,
+  mode,
+  me,
+  modeBusy,
+  onSetMode,
 }: {
+  mode?: EngineMode;
+  me?: Me;
+  modeBusy: boolean;
+  onSetMode: (m: EngineMode) => void;
   tab: DeskTab;
   onTab: (t: DeskTab) => void;
   metrics?: Metrics;
@@ -49,7 +96,7 @@ export default function TopBar({
   onOpenGuide: () => void;
 }) {
   const [confirmReset, setConfirmReset] = useState(false);
-  const [avatarFailed, setAvatarFailed] = useState(false);
+  const [confirmMode, setConfirmMode] = useState<EngineMode | null>(null);
 
   const running = !!stream?.running;
   const openCount = metrics?.open_alerts ?? 0;
@@ -98,7 +145,7 @@ export default function TopBar({
           </button>
 
           <nav className="flex items-center gap-1" aria-label="Primary navigation">
-            {NAV_ITEMS.map((item) => {
+            {NAV_ITEMS.filter((i) => i.id !== "staff" || me?.can_manage_users).map((item) => {
               const active = tab === item.id;
               const Icon = item.icon;
               return (
@@ -116,6 +163,16 @@ export default function TopBar({
                 >
                   <Icon className="size-3.5 shrink-0" aria-hidden="true" />
                   <span>{item.label}</span>
+                  {item.id === "approvals" && (metrics?.pending_approvals ?? 0) > 0 && (
+                    <span data-testid="nav-approvals-badge" className="rounded-[6px] bg-[#B45309] px-1.5 py-px font-mono text-[11px] font-semibold text-white tabular-nums">
+                      {metrics?.pending_approvals}
+                    </span>
+                  )}
+                  {item.id === "grievances" && (metrics?.open_grievances ?? 0) > 0 && (
+                    <span data-testid="nav-grievances-badge" className={cn("rounded-[6px] px-1.5 py-px font-mono text-[11px] font-semibold tabular-nums", active ? "bg-accent text-white" : "bg-subtle text-ink-secondary")}>
+                      {metrics?.open_grievances}
+                    </span>
+                  )}
                   {item.id === "cases" && openCount > 0 && (
                     <span
                       className={cn(
@@ -133,6 +190,7 @@ export default function TopBar({
         </div>
 
         <div className="flex items-center gap-2">
+          <ModeSwitcher mode={mode} me={me} busy={modeBusy} onSetMode={(m) => setConfirmMode(m)} />
           <button
             data-testid="stream-toggle-button"
             disabled={busy.stream}
@@ -195,29 +253,52 @@ export default function TopBar({
             <span className="hidden xl:inline">Reset</span>
           </Button>
 
-          <div
-            className="ml-1 hidden items-center gap-2 border-l border-line pl-3 md:flex"
-            title="Ariba Gazi — Lead Fraud Analyst"
-          >
-            {avatarFailed ? (
-              <div className="flex size-7 items-center justify-center rounded-full bg-subtle text-[11px] font-semibold text-ink">
-                AG
-              </div>
-            ) : (
-              <img
-                src="/analyst-avatar.jpg"
-                alt="Ariba Gazi"
-                onError={() => setAvatarFailed(true)}
-                className="size-7 rounded-full border border-line object-cover"
-              />
-            )}
-            <div className="hidden leading-tight 2xl:block">
-              <div className="text-[12.5px] font-medium text-ink">Ariba Gazi</div>
-              <div className="text-[11px] text-ink-muted">Fraud Ops</div>
+          <div className="ml-1 flex items-center gap-2 border-l border-line pl-3" data-testid="staff-identity">
+            <div className="hidden text-right leading-tight 2xl:block">
+              <div className="text-[12.5px] font-medium text-ink">{me?.name ?? "Staff"}</div>
+              <div className="text-[11px] text-ink-muted" data-testid="staff-role-label">{me?.role_label ?? ""}</div>
             </div>
+            <UserButton />
           </div>
         </div>
       </header>
+
+      {mode && (
+        <div
+          data-testid="mode-status-pill"
+          className={cn("flex h-8 shrink-0 items-center gap-2 border-b px-6 text-[12.5px]",
+            mode === "SHADOW" ? "border-line bg-[#F3F4F6] text-[#1F2937]" : "border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]")}
+        >
+          {mode === "SHADOW" ? <Eye className="size-3.5" aria-hidden="true" /> : <ShieldCheck className="size-3.5" aria-hidden="true" />}
+          <strong className="font-semibold">{mode === "SHADOW" ? "Shadow Mode (Read-Only Tap)" : "Enforce Mode"}</strong>
+          <span className="truncate">
+            {mode === "SHADOW"
+              ? SHADOW_PILL
+              : "Automated protection capped at temporary 15-minute outbound review holds. Freezes need Checker approval."}
+          </span>
+        </div>
+      )}
+
+      <Modal
+        open={confirmMode !== null}
+        onClose={() => setConfirmMode(null)}
+        title={confirmMode === "ENFORCE" ? "Switch to Enforce Mode?" : "Switch to Shadow Mode?"}
+        description={
+          confirmMode === "ENFORCE"
+            ? "MuleDetect will place temporary 15-minute outbound review holds on HOLD and ESCALATE tier accounts. Inbound credits stay open. No account is ever frozen without Checker approval."
+            : "MuleDetect becomes a read-only tap: alerts and would-have-blocked metrics only. Any temporary holds are released; Checker-approved freezes remain."
+        }
+        testId="mode-confirm-dialog"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setConfirmMode(null)}>Cancel</Button>
+            <Button variant="primary" loading={modeBusy} data-testid="mode-confirm-button"
+              onClick={() => { if (confirmMode) onSetMode(confirmMode); setConfirmMode(null); }}>
+              Switch mode
+            </Button>
+          </>
+        }
+      />
 
       <Modal
         open={confirmReset}

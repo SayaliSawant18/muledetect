@@ -24,7 +24,8 @@ _cache: dict[str, list[Acct]] = {}
 
 async def load_cache() -> None:
     accts = await db[ACCOUNTS].find({}, {"_id": 0}).to_list(None)
-    benign = [a for a in accts if not a.get("is_mule_truth")]
+    receivers = [a for a in accts if a.get("is_receive_only_profile")]
+    benign = [a for a in accts if not a.get("is_mule_truth") and not a.get("is_receive_only_profile")]
     savings = [a for a in benign if a["account_type"] == "savings"]
     _cache.clear()
     _cache.update(
@@ -34,6 +35,8 @@ async def load_cache() -> None:
         shops=[a for a in benign if a["account_type"] == "merchant" and a["holder_name"] not in UTILITY_MERCHANTS],
         utilities=[a for a in benign if a["holder_name"] in UTILITY_MERCHANTS],
         mules=[a for a in accts if a.get("is_mule_truth")],
+        traders=[a for a in benign if a["account_type"] == "trader"],
+        receivers=receivers,
         landlords=savings[:15],
     )
 
@@ -82,7 +85,13 @@ def gen_benign(ts: datetime) -> list[Txn]:
             out.append(make_txn(payer, f, round(random.uniform(150, 1500)), "UPI", t))
             t -= timedelta(seconds=random.randint(5, 40))
         return out
-    if r < 0.90:  # rent
+    if r < 0.87 and len(c["traders"]) >= 2:  # trader two-way settlement (legitimate high volume)
+        a, b = random.sample(c["traders"], 2)
+        return [make_txn(a, b, round(random.uniform(60_000, 400_000) / 500) * 500, random.choice(["NEFT", "IMPS"]), ts)]
+    if r < 0.90 and c["receivers"]:  # donation / fee / pension credit into a receive-only account
+        return [make_txn(random.choice(c["savings"]), random.choice(c["receivers"]),
+                         round(random.uniform(500, 15_000)), random.choice(["UPI", "NEFT"]), ts)]
+    if r < 0.92:  # rent
         landlord = random.choice(c["landlords"])
         tenant = random.choice([s for s in c["savings"] if s is not landlord])
         amt = round(random.uniform(8000, 25000) / 100) * 100

@@ -1,10 +1,20 @@
 import { useState } from "react";
 import { Inbox, Search } from "lucide-react";
 import type { AlertView } from "@/lib/types";
-import { STATUS_LABEL, STATUS_TONE, TIER_HEX, TIER_LABEL, relTime } from "@/lib/format";
+import { PRIORITY_META, STATUS_LABEL, STATUS_TONE, TIER_HEX, TIER_LABEL, inr, relTime } from "@/lib/format";
 import { Badge, EmptyState, Skeleton, cn } from "@/components/ds/primitives";
+import AccountBadges from "@/components/AccountBadges";
 
 type QueueFilter = "open" | "all" | "resolved";
+type SortBy = "recovery" | "risk" | "recent";
+const SORTERS: Record<SortBy, (a: AlertView, b: AlertView) => number> = {
+  recovery: (a, b) =>
+    PRIORITY_META[b.recovery_priority].rank - PRIORITY_META[a.recovery_priority].rank ||
+    b.recoverable_amount_inr - a.recoverable_amount_inr ||
+    b.score - a.score,
+  risk: (a, b) => b.score - a.score || b.updated_at.localeCompare(a.updated_at),
+  recent: (a, b) => b.updated_at.localeCompare(a.updated_at),
+};
 const RESOLVED = new Set(["FROZEN", "CLEARED"]);
 
 function matchesFilter(a: AlertView, filter: QueueFilter): boolean {
@@ -30,6 +40,7 @@ export default function CaseList({
 }) {
   const [filter, setFilter] = useState<QueueFilter>("open");
   const [query, setQuery] = useState("");
+  const [sortBy, setSortBy] = useState<SortBy>("recovery");
 
   const openCount = alerts.filter((a) => !RESOLVED.has(a.status)).length;
   const resolvedCount = alerts.filter((a) => RESOLVED.has(a.status)).length;
@@ -43,7 +54,7 @@ export default function CaseList({
       (a.holder_name ?? "").toLowerCase().includes(q) ||
       a.patterns.some((p) => p.toLowerCase().includes(q))
     );
-  });
+  }).sort(SORTERS[sortBy]);
 
   const tabs: { id: QueueFilter; label: string; count: number }[] = [
     { id: "open", label: "Open", count: openCount },
@@ -84,6 +95,20 @@ export default function CaseList({
             );
           })}
         </div>
+
+        <label className="mt-2.5 flex items-center gap-2 text-[12px] text-ink-muted">
+          <span className="shrink-0">Sort by</span>
+          <select
+            data-testid="case-sort-select"
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as SortBy)}
+            className="h-7 flex-1 rounded-[6px] border border-line bg-canvas px-2 text-[12.5px] text-ink focus:border-accent focus:outline-none"
+          >
+            <option value="recovery">Recovery Priority (₹ Recoverable)</option>
+            <option value="risk">Risk Score</option>
+            <option value="recent">Most Recent</option>
+          </select>
+        </label>
 
         {alerts.length > 4 && (
           <div className="relative mt-2.5">
@@ -183,11 +208,27 @@ export default function CaseList({
                     </div>
                   </div>
 
-                  <div className="mt-2.5 flex items-center justify-between gap-2">
+                  <AccountBadges
+                    type={a.account_type}
+                    receiveOnly={a.is_receive_only}
+                    blacklisted={a.is_blacklisted}
+                    compact
+                    idPrefix={`alert-${a.account_id}`}
+                    className="mt-2"
+                  />
+
+                  <div className="mt-2 flex items-center justify-between gap-2">
                     <span className="truncate text-[12px] text-ink-secondary">
                       {primaryPattern}
                       {a.patterns.length > 1 ? ` +${a.patterns.length - 1}` : ""}
                     </span>
+                    <Badge
+                      tone={a.recoverable_amount_inr > 0 ? PRIORITY_META[a.recovery_priority].tone : "neutral"}
+                      testId={`alert-recoverable-${a.account_id}`}
+                      className="ml-auto px-1.5 py-0 font-mono text-[11px]"
+                    >
+                      {inr(a.recoverable_amount_inr)} recoverable
+                    </Badge>
                     {a.status !== "OPEN" && (
                       <Badge tone={STATUS_TONE[a.status]} className="px-1.5 py-0 text-[11px]">
                         {STATUS_LABEL[a.status]}

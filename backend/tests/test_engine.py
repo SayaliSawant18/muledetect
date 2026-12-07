@@ -4,15 +4,34 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from engine.explain import explain
 from engine.features import extract
 from engine.graph import TxnGraph
+from engine.recovery import trace
 from engine.scorer import score
+from tests.conftest import staff_headers
+
+
+def _mode(client, mode):
+    r = client.post("/system/mode", json={"mode": mode}, headers=staff_headers("checker"))
+    assert r.status_code == 200 and r.json()["mode"] == mode
 
 
 @pytest.fixture(autouse=True)
 def _reset(client):
     assert client.post("/demo/reset").status_code == 200
+    _mode(client, "SHADOW")
     yield
+
+
+def _approve_freeze(client, alert_id, action_type="FREEZE_RING"):
+    req = client.post(f"/alerts/{alert_id}/freeze-request", headers=staff_headers("investigator"),
+                      json={"action_type": action_type, "justification_note": "Ring confirmed by graph evidence"})
+    assert req.status_code == 200, req.text
+    d = client.post(f"/approvals/{req.json()['approval_id']}/decide", headers=staff_headers("checker"),
+                    json={"decision": "approve", "authorizer_name": "R. Iyer", "note": "Evidence verified"})
+    assert d.status_code == 200, d.text
+    return req.json(), d.json()
 
 
 def _ring_alerts(client, result):
@@ -76,6 +95,7 @@ def _top_alert(client, result):
 
 
 def test_triage_actions_and_blocked_cashout(client):
+    _mode(client, "ENFORCE")
     a = _top_alert(client, client.post("/simulate/pass_through").json())
     aid, acc = a["alert_id"], a["account_id"]
     assert client.post(f"/alerts/{aid}/action", json={"action": "bogus"}).status_code == 422
@@ -95,26 +115,113 @@ def test_triage_actions_and_blocked_cashout(client):
     assert r["alert"]["status"] == "CLEARED" and r["alert"]["score"] == a["score"]
 
 
-def test_freeze_ring_matches_preview_and_logs_once(client):
+def test_freeze_ring_requires_checker_approval(client, maker, checker):
     a = _top_alert(client, client.post("/simulate/hub_spoke").json())
-    aid = a["alert_id"]
+    aid, acc = a["alert_id"], a["account_id"]
+    assert client.post(f"/alerts/{aid}/action", json={"action": "freeze_ring"}).status_code == 422  # no instant freeze
     preview = client.get(f"/alerts/{aid}/freeze-preview").json()
-    assert preview["targets"][0] == a["account_id"]
-    r = client.post(f"/alerts/{aid}/action", json={"action": "freeze_ring"}).json()
-    assert r["frozen_accounts"] == preview["targets"]
-    assert r["alert"]["status"] == "FROZEN"
-    trail = client.get(f"/alerts/{aid}").json()["actions"]
-    assert [x["action"] for x in trail].count("FREEZE_RING") == 1
-    assert all(x["account_id"] == a["account_id"] for x in trail)
-    ev = client.get(f"/alerts/{aid}/evidence").json()
-    assert [x["action"] for x in ev["audit_trail"]].count("FREEZE_RING") == 1
-    for acc in r["frozen_accounts"]:
-        assert client.post(f"/accounts/{acc}/attempt-cashout").json()["blocked"] is True
+    assert preview["targets"][0] == acc and len(preview["target_profiles"]) == len(preview["targets"])
+    body = {"action_type": "FREEZE_RING", "justification_note": "Hub with shared device, 8 spokes"}
+    assert client.post(f"/alerts/{aid}/freeze-request", json=body).status_code == 401
+    req = client.post(f"/alerts/{aid}/freeze-request", json=body, headers=maker).json()
+    assert req["status"] == "PENDING" and req["target_accounts"] == preview["targets"]
+    assert client.post(f"/alerts/{aid}/freeze-request", json=body, headers=maker).status_code == 409
+    for t in req["target_accounts"]:  # nothing frozen while pending
+        assert client.get(f"/accounts/{t}").json()["account"]["status"] != "frozen"
+    pending = client.get("/approvals", params={"status": "PENDING"}, headers=maker).json()
+    assert [p["approval_id"] for p in pending] == [req["approval_id"]]
+    decision = {"decision": "approve", "authorizer_name": "R. Iyer", "note": "Verified"}
+    assert client.post(f"/approvals/{req['approval_id']}/decide", json=decision, headers=maker).status_code == 403
+    r = client.post(f"/approvals/{req['approval_id']}/decide", json=decision, headers=checker).json()
+    assert r["approval"]["status"] == "APPROVED" and r["frozen_accounts"] == preview["targets"]
+    assert client.post(f"/approvals/{req['approval_id']}/decide", json=decision, headers=checker).status_code == 409
+    trail = [x["action"] for x in client.get(f"/alerts/{aid}").json()["actions"]]
+    assert trail.count("FREEZE_REQUESTED") == 1 and trail.count("FREEZE_APPROVED_BY_AUTHORIZER") == 1
+    assert client.get(f"/alerts/{aid}").json()["status"] == "FROZEN"
+    for t in r["frozen_accounts"]:
+        assert client.get(f"/accounts/{t}").json()["account"]["status"] == "frozen"
+        assert client.post(f"/accounts/{t}/attempt-cashout").json()["blocked"] is True
+
+
+def test_rejected_freeze_leaves_accounts_unfrozen(client, maker, checker):
+    a = _top_alert(client, client.post("/simulate/pass_through").json())
+    req = client.post(f"/alerts/{a['alert_id']}/freeze-request", headers=maker,
+                      json={"action_type": "FREEZE_ACCOUNT", "justification_note": "Pass-through suspected"}).json()
+    assert req["target_accounts"] == [a["account_id"]]
+    r = client.post(f"/approvals/{req['approval_id']}/decide", headers=checker,
+                    json={"decision": "reject", "authorizer_name": "R. Iyer", "note": "Insufficient evidence"}).json()
+    assert r["approval"]["status"] == "REJECTED" and r["frozen_accounts"] == []
+    assert client.get(f"/accounts/{a['account_id']}").json()["account"]["status"] == "active"
+    trail = [x["action"] for x in client.get(f"/alerts/{a['alert_id']}").json()["actions"]]
+    assert "FREEZE_REJECTED" in trail and "FREEZE_APPROVED_BY_AUTHORIZER" not in trail
+
+
+def test_engine_never_auto_freezes(client):
+    _mode(client, "ENFORCE")
+    for p in ("pass_through", "circular", "hub_spoke"):
+        r = client.post(f"/simulate/{p}").json()
+        for acc in r["accounts_involved"]:
+            assert client.get(f"/accounts/{acc}").json()["account"]["status"] != "frozen"
+
+
+def test_shadow_mode_alerts_without_touching_accounts(client):
+    assert client.get("/system/mode").json()["mode"] == "SHADOW"
+    r = client.post("/simulate/hub_spoke").json()
+    alerts = _ring_alerts(client, r)
+    assert alerts and all(x["shadow_recommended_action"] for x in alerts)
+    assert any(x["shadow_recommended_action"] in ("WOULD_HOLD_15M", "WOULD_ESCALATE") for x in alerts)
+    for acc in r["accounts_involved"]:
+        assert client.get(f"/accounts/{acc}").json()["account"]["status"] == "active"
+    top = max(alerts, key=lambda x: x["score"])
+    c = client.post(f"/accounts/{top['account_id']}/attempt-cashout").json()
+    assert c["blocked"] is False and c["shadow_would_block"] is True and c["mode"] == "SHADOW"
+    m = client.get("/metrics").json()
+    assert m["mode"] == "SHADOW" and m["shadow_alerts"] > 0 and m["money_protected"] == 0
+    assert m["shadow_would_protect_inr"] == pytest.approx(c["amount"])
+    detail = client.get(f"/alerts/{top['alert_id']}").json()
+    assert detail["shadow_recommended_action"] == "WOULD_BLOCK_CASHOUT"
+    assert detail["shadow_would_protect_inr"] == pytest.approx(c["amount"])
+    assert client.post("/system/mode", json={"mode": "ENFORCE"}).status_code == 401
+    assert client.post("/system/mode", json={"mode": "ENFORCE"},
+                       headers=staff_headers("investigator")).status_code == 403
+
+
+def test_grievance_unfreeze_and_clear(client, maker):
+    _mode(client, "ENFORCE")
+    a = _top_alert(client, client.post("/simulate/pass_through").json())
+    acc = a["account_id"]
+    client.post(f"/alerts/{a['alert_id']}/action", json={"action": "hold"})
+    look = client.post("/grievances/lookup", json={"reference": a["alert_id"]}).json()
+    assert look["account_id"] == acc and look["restriction_status"] == "OUTBOUND_HOLD"
+    assert "score" not in look["plain_reason"].lower() and "i4c" not in look["plain_reason"].lower()
+    g = client.post("/grievances", json={
+        "reference": acc, "customer_name": "Test Customer", "contact_info": "+91 9000000000",
+        "category": "FAMILY_OR_PERSONAL_TRANSFER", "explanation": "These were transfers to my family members.",
+        "supporting_reference": "UTR 1234567890"}).json()
+    assert g["grievance_id"].startswith("GRV-") and g["status"] == "SUBMITTED"
+    assert client.get("/grievances").status_code == 401
+    assert any(x["grievance_id"] == g["grievance_id"] for x in client.get("/grievances", headers=maker).json())
+    r = client.post(f"/grievances/{g['grievance_id']}/resolve", headers=maker,
+                    json={"action": "unfreeze_and_clear", "note": "Verified family transfers"}).json()
+    assert r["status"] == "RESOLVED_UNFROZEN"
+    assert client.get(f"/grievances/{g['grievance_id']}").json()["status"] == "RESOLVED_UNFROZEN"
+    assert client.get(f"/accounts/{acc}").json()["account"]["status"] == "active"
+    alert = client.get(f"/alerts/{a['alert_id']}").json()
+    assert alert["status"] == "CLEARED"
+    assert "GRIEVANCE_CLEARED_FALSE_POSITIVE" in [x["action"] for x in alert["actions"]]
+    assert client.post(f"/accounts/{acc}/attempt-cashout").json()["blocked"] is False
+
+
+def test_seeded_profiles_and_grievances(client, maker):
+    gs = client.get("/grievances", headers=maker).json()
+    assert len(gs) >= 3 and {"trader", "merchant"} <= {g["account_type"] for g in gs}
+    assert client.get("/accounts/ACC-2001").json()["account"]["account_type"] == "trader"
 
 
 async def test_restart_rebuilds_metrics(client):
     from engine.pipeline import Engine
 
+    _mode(client, "ENFORCE")
     for p in ("pass_through", "circular", "hub_spoke"):
         client.post(f"/simulate/{p}")
     a = _top_alert(client, client.post("/simulate/pass_through").json())
@@ -138,7 +245,7 @@ def test_simulation_rejected_when_mule_pool_frozen(client):
             return
         top = [x for x in _ring_alerts(client, res.json()) if x["status"] != "FROZEN"]
         if top:
-            client.post(f"/alerts/{max(top, key=lambda x: x['score'])['alert_id']}/action", json={"action": "freeze_ring"})
+            _approve_freeze(client, max(top, key=lambda x: x["score"])["alert_id"])
     pytest.fail("expected 409 once the mule pool is frozen")
 
 
@@ -164,9 +271,11 @@ def test_busy_merchant_stays_normal():
     g.set_accounts([_acct("M1", "merchant")] + [_acct(f"C{i}") for i in range(20)])
     for i in range(20):
         g.add_txn(_txn(i, f"C{i}", "M1", 150 + i * 90, 14 - i * 0.6))
-    s = score(extract(g, "M1"))
+    f = extract(g, "M1")
+    s = score(f)
     assert s["score"] < 40 and s["tier"] == "NORMAL", s
-    assert [x["key"] for x in s["signals"]] == ["fan_in_burst"]
+    assert f["is_receive_only"] and f["account_role"] == "merchant" and f["is_merchant_or_trader"]
+    assert s["signals"] == [] and {n["key"] for n in s["notes"]} >= {"receive_only_protection"}
 
 
 def test_salary_credit_stays_normal():
@@ -184,3 +293,92 @@ def test_bill_split_stays_normal():
         g.add_txn(_txn(i, "P1", f"F{i}", 600, 3 - i * 0.5, new=True))
     s = score(extract(g, "P1"))
     assert s["score"] < 40 and s["tier"] == "NORMAL", s
+
+
+# ---------- account profiling, blacklist, fund tracing (in-process) ----------
+def _settlement_graph(typ, **kw):
+    """Account X receives 6 settlements then pays out most of it to 4 counterparties within minutes."""
+    g = TxnGraph()
+    g.set_accounts([_acct("X", typ, **kw)] + [_acct(f"P{i}", "trader") for i in range(10)])
+    for i in range(6):
+        g.add_txn(_txn(i, f"P{i}", "X", 50_000, 14 - i))
+    for i in range(4):
+        g.add_txn(_txn(10 + i, "X", f"P{6 + i}", 70_000, 6 - i, new=True))
+    return g
+
+
+def test_trader_and_merchant_dampening_reduces_false_positives():
+    raw = score(extract(_settlement_graph("savings"), "X"))
+    for typ in ("trader", "merchant"):
+        f = extract(_settlement_graph(typ), "X")
+        s = score(f)
+        assert f["is_merchant_or_trader"] and not f["is_receive_only"]
+        assert s["score"] < raw["score"] and s["tier"] == "NORMAL", (raw, s)
+        assert "fan_in_burst" not in {x["key"] for x in s["signals"]}
+        assert any(n["key"] == "merchant_trader_dampening" for n in s["notes"])
+        assert any(r["signal"] == "merchant_trader_dampening" for r in explain(f, s)["reasons"])
+    assert raw["tier"] != "NORMAL"
+    # strong mule indicator (shared device cluster) cancels the dampening
+    g = _settlement_graph("trader", device="DEV-SHARED")
+    g.set_accounts(list(g.accounts.values()) + [_acct("Z1", device="DEV-SHARED"), _acct("Z2", device="DEV-SHARED")])
+    for i, t in enumerate(list(_settlement_graph("trader").G.edges(data=True))):
+        g.add_txn({**t[2], "from_account": t[0], "to_account": t[1], "txn_id": f"R{i}"})
+    assert score(extract(g, "X"))["score"] > score(extract(_settlement_graph("trader"), "X"))["score"]
+
+
+def test_receive_only_never_pass_through():
+    g = TxnGraph()
+    g.set_accounts([_acct("R1", is_new=True, kyc_level="minimal")] + [_acct(f"S{i}") for i in range(8)])
+    for i in range(8):
+        g.add_txn(_txn(i, f"S{i}", "R1", 9_000, 12 - i))
+    f = extract(g, "R1")
+    s = score(f)
+    assert f["is_receive_only"] and f["total_outbound_count"] == 0 and f["total_inbound_count"] == 8
+    assert f["pass_through_ratio"] == 0
+    keys = {x["key"] for x in s["signals"]}
+    assert not keys & {"rapid_pass_through", "fast_dwell", "micro_splitting", "fan_in_burst"}
+    assert s["tier"] in ("NORMAL", "MONITOR") and "Rapid Pass-Through" not in s["patterns"]
+
+
+def test_receive_only_tainted_sink_labelled():
+    g = TxnGraph()
+    g.set_accounts([_acct("SINK"), _acct("MULE", tier="HOLD")])
+    g.add_txn({**_txn(1, "MULE", "SINK", 40_000, 3), "source": "sim_pass_through"})
+    f = extract(g, "SINK")
+    s = score(f)
+    assert f["is_receive_only"] and "Recovery Sink" in s["patterns"] and s["tier"] in ("NORMAL", "MONITOR")
+    assert "Potential Recovery Sink" in explain(f, s)["summary"] or s["tier"] == "NORMAL"
+
+
+def test_blacklist_triggers_watchlist_signal():
+    g = TxnGraph()
+    g.set_accounts([_acct("B1", is_blacklisted=True, blacklist_source="I4C Suspect Registry",
+                          blacklist_reason="NCRP complaint match"), _acct("C1")])
+    g.add_txn(_txn(1, "C1", "B1", 2_000, 2))
+    f = extract(g, "B1")
+    s = score(f)
+    assert f["is_blacklisted"] and f["blacklist_source"] == "I4C Suspect Registry"
+    hit = [x for x in s["signals"] if x["key"] == "watchlist_blacklist_hit"]
+    assert hit and hit[0]["points"] == 35 and s["tier"] != "NORMAL" and "Watchlist Hit" in s["patterns"]
+    text = next(r["text"] for r in explain(f, s)["reasons"] if r["signal"] == "watchlist_blacklist_hit")
+    assert "I4C Suspect Registry" in text and "NCRP complaint match" in text
+
+
+def test_fund_trace_partitions_recoverable_vs_exited():
+    g = TxnGraph()
+    g.set_accounts([_acct(a) for a in ("V", "M", "A", "B", "C")])
+    sim = {"source": "sim_pass_through"}
+    g.add_txn({**_txn(1, "V", "M", 50_000, 10), **sim})
+    g.add_txn({**_txn(2, "M", "A", 20_000, 8), **sim})   # A keeps it (receive-only) -> recoverable
+    g.add_txn({**_txn(3, "M", "B", 20_000, 7), **sim})   # B forwards everything to cash-out
+    g.add_txn({**_txn(4, "B", "C", 20_000, 5), "source": "sim_cashout"})  # -> exited
+    t = trace(g, "M")
+    assert t["total_traced_inflow_inr"] == 50_000
+    assert t["recoverable_amount_inr"] == pytest.approx(20_000)
+    assert t["at_risk_layering_inr"] == pytest.approx(10_000)  # still in M, which is actively forwarding
+    assert t["exited_unrecoverable_inr"] == pytest.approx(20_000)
+    assert t["recovery_rate_pct"] == pytest.approx(40.0)
+    assert t["recovery_targets"][0]["account_id"] == "A" and t["recovery_targets"][0]["hop"] == 1
+    assert t["recovery_priority"] == "CRITICAL_GOLDEN_HOUR"
+    g.accounts["M"]["status"] = "held"  # once M is held, its balance is recoverable
+    assert trace(g, "M")["recoverable_amount_inr"] == pytest.approx(30_000)
